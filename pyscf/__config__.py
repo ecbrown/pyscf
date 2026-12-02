@@ -9,8 +9,13 @@ import tempfile
 
 DEBUG = False
 
-MAX_MEMORY = int(os.environ.get('PYSCF_MAX_MEMORY', 4000)) # MB
-TMPDIR = os.environ.get('PYSCF_TMPDIR', tempfile.gettempdir())
+MAX_MEMORY = int(os.environ.get('PYSCF_MAX_MEMORY', 65536)) # MB
+_default_nvme_scratch = '/run/media/ecbrown/ssd2t2/ecbrown/scratch/pyscf'
+TMPDIR = os.environ.get(
+    'PYSCF_TMPDIR',
+    _default_nvme_scratch if os.path.isdir(_default_nvme_scratch) else tempfile.gettempdir(),
+)
+del _default_nvme_scratch
 ARGPARSE = bool(os.getenv('PYSCF_ARGPARSE', False))
 DISABLE_EVAL = bool(os.getenv('PYSCF_DISABLE_EVAL', False))
 
@@ -22,7 +27,8 @@ UNIT = 'angstrom'
 #
 for conf_file in (os.environ.get('PYSCF_CONFIG_FILE', None),
                   os.path.join(os.path.abspath('.'), '.pyscf_conf.py'),
-                  os.path.join(os.environ.get('HOME', '.'), '.pyscf_conf.py')):
+                  os.path.join(os.environ.get('HOME', '.'), '.pyscf_conf.py'),
+                  os.path.join(os.path.dirname(__file__), 'pyscf_conf.py')):
     if conf_file is not None and os.path.isfile(conf_file):
         break
 else:

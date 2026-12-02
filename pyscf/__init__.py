@@ -95,6 +95,8 @@ if numpy.__version__[:5] in ('1.16.', '1.17.'):
 
 from pyscf import __config__
 from pyscf import lib
+if 'OMP_NUM_THREADS' not in os.environ:
+    lib.num_threads(24)
 from pyscf import gto
 from pyscf import scf
 from pyscf import ao2mo

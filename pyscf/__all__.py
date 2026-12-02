@@ -10,6 +10,7 @@ from . import sgx
 from . import solvent
 from . import tools
 from . import x2c
+from . import qtaim
 
 from . import geomopt
 
