@@ -26,7 +26,8 @@ Comprehensive integration & physics test suite for ``pyscf.qtaim`` (`libqtaim` C
      `ROHF`/`RKS`/`UKS`), `FCI`, `X2C`, `4c-DHF`, ECP `<EDF>` core density
      restoration, and `caveman_qtaim` (`d = 0` spherical GTOs);
   4. Periodic auto-`k` (`qtaim_select_kgrid_auto`) and `caveman_qtaim` on a 2D slab
-     (`N_z = 1`), insulating `Rock-Salt LiH`, and metallic `BCC Li` (`R_k: 30 -> 50`).
+     (`N_z = 1`), insulating `Rock-Salt LiH`, and metallic `BCC Li` (`R_k: 30 -> 50`);
+     the crystal cells that `libqtaim` >= 1.7.1 refuses or cannot classify.
 '''
 
 import ctypes
@@ -56,6 +57,7 @@ from pyscf.mcscf.krgasscf import KRGASSCF, make_2c_bp1e_scf
 from pyscf.tools import wfx_format
 from pyscf.qtaim import (
     QTAIM,
+    QTAIMCrystal,
     QTAIM_FMT_QTAIM_WFX_3,
     QTAIM_LINALG_SYSTEM,
     QTAIM_SYM_C1,
@@ -234,10 +236,39 @@ def _build_interatomic_uncorrelated_2rdm(mol, mo_coeff, ncore, ncas, rdm1_act, r
     return p2_uncorr_mo, n_AB_exact, n_A * n_B
 
 
+def _set_explicit_pair_density(qt, mc, rdm1_act, rdm2_act=None):
+    '''Hand ``libqtaim`` a model pair density as explicit cumulant modes. With
+    ``rdm2_act=None`` it is the determinant-like form of the 1-RDM, D(pq) D(rs) -
+    D(ps) D(rq) / 2; otherwise that form outside the active block and ``rdm2_act``
+    (which need not be N-representable) inside it. libqtaim >= 1.7.0 builds neither
+    by itself: it refuses fractional occupations and inconsistent 2-RDM traces.
+    '''
+    ncore, ncas = mc.ncore, mc.ncas
+    nocc = ncore + ncas
+    act = slice(ncore, nocc)
+    d1 = np.zeros((nocc, nocc))
+    d1[:ncore, :ncore] = 2.0 * np.eye(ncore)
+    d1[act, act] = rdm1_act
+    coulomb = np.einsum('pq,rs->pqrs', d1, d1)
+    p2 = coulomb - 0.5 * np.einsum('ps,rq->pqrs', d1, d1)
+    if rdm2_act is not None:
+        p2[act, act, act, act] = rdm2_act
+    cum = p2 - coulomb
+    cum = 0.5 * (cum + cum.transpose(1, 0, 2, 3))
+    cum = 0.5 * (cum + cum.transpose(0, 1, 3, 2))
+    mat = cum.reshape(nocc * nocc, nocc * nocc)
+    lam, vec = np.linalg.eigh(0.5 * (mat + mat.T))
+    keep = np.abs(lam) > 1e-13
+    _, _, _, ext_mo_prim = wfx_format.unfold_mo_to_raw_primitives(mc.mol, mc.mo_coeff)
+    c_occ = ext_mo_prim.T[:nocc]
+    modes = np.array([c_occ.T @ v.reshape(nocc, nocc) @ c_occ for v in vec[:, keep].T])
+    qt._set_cumulant_modes(lam[keep], np.ascontiguousarray(0.5 * (modes + modes.transpose(0, 2, 1))))
+
+
 class TestPySCFQTAIMBridge(unittest.TestCase):
 
     def test_libqtaim_abi_and_keith_1_to_84_wfx3(self):
-        self.assertEqual(get_version(), (1, 2, 0))
+        self.assertEqual(get_version(), (1, 7, 1))
         self.assertTrue(has_openmp())
         self.assertEqual(linalg_tier(), QTAIM_LINALG_SYSTEM)
         self.assertEqual(len(wfx_format.AIMALL_TYPE_POWERS), 84)
@@ -354,7 +385,8 @@ B    I
                 # Explicit C1 == Maximal Symmetry gate at R = 3.07 bohr
                 if abs(R - 3.07) < 1e-6:
                     bas_c1 = qt_sa.integrate_basins(**grid_kw, sym_mode=QTAIM_SYM_C1)
-                    self.assertEqual(bas_sa['n_unique_computed'], 1)
+                    # no symmetry reuse: every atom is integrated in both modes
+                    self.assertEqual(bas_sa['n_unique_computed'], 2)
                     self.assertEqual(bas_c1['n_unique_computed'], 2)
                     self.assertLess(abs(bas_sa['atoms'][1]['N'] - bas_c1['atoms'][1]['N']), 1e-11)
                     self.assertLess(abs(bas_sa['sum_E_IQA'] - bas_c1['sum_E_IQA']), 1e-10)
@@ -371,18 +403,22 @@ B    I
                 self.assertLess(abs(bas_sa['sum_E_IQA'] - bas_wfx['sum_E_IQA']), 1e-12)
 
                 # 4. Compare 1-RDM-only (use_2rdm=False) vs correlated 2-RDM (use_2rdm=True)
-                bas_1rdm = QTAIM(mc_pi, use_2rdm=False).integrate_basins(**grid_kw)
+                dm1_list, dm2_list = mc_pi.fcisolver.states_make_rdm12(
+                    mc_pi.ci, mc_pi.ncas, mc_pi.nelecas
+                )
+                w = np.asarray(mc_pi.weights, dtype=np.float64)
+                rdm1_act = np.einsum('k,kpq->pq', w, dm1_list)
+                rdm2_act = np.einsum('k,kpqrs->pqrs', w, dm2_list)
+                qt_1rdm = QTAIM(mc_pi, use_2rdm=False)
+                # fractional natural occupations alone give no IQA pair density
+                self.assertFalse(qt_1rdm.iqa_available)
+                _set_explicit_pair_density(qt_1rdm, mc_pi, rdm1_act)
+                bas_1rdm = qt_1rdm.integrate_basins(**grid_kw)
 
                 # At stretched geometries (R = 8.0, 12.0), isolate the exact interatomic +0.25/R
                 # fractional-charge Coulomb repulsion cancelled by qtaim_wfn_set_active_2rdm!
                 inter_repulsion = None
                 if R >= 8.0:
-                    dm1_list, dm2_list = mc_pi.fcisolver.states_make_rdm12(
-                        mc_pi.ci, mc_pi.ncas, mc_pi.nelecas
-                    )
-                    w = np.asarray(mc_pi.weights, dtype=np.float64)
-                    rdm1_act = np.einsum('k,kpq->pq', w, dm1_list)
-                    rdm2_act = np.einsum('k,kpqrs->pqrs', w, dm2_list)
                     p2_uncorr_ab, n_ab_exact, n_ab_1rdm = _build_interatomic_uncorrelated_2rdm(
                         mc_pi.mol, mc_pi.mo_coeff, mc_pi.ncore, mc_pi.ncas, rdm1_act, rdm2_act
                     )
@@ -391,18 +427,7 @@ B    I
                     self.assertAlmostEqual(n_ab_1rdm, 12.25, delta=1e-4)
 
                     qt_uncorr_ab = QTAIM(mc_pi, use_2rdm=True)
-                    _, _, _, ext_mo_prim = wfx_format.unfold_mo_to_raw_primitives(
-                        mc_pi.mol, mc_pi.mo_coeff
-                    )
-                    qt_uncorr_ab._set_active_2rdm(
-                        mc_pi.ncore,
-                        None,
-                        mc_pi.ncas,
-                        None,
-                        np.ascontiguousarray(ext_mo_prim.T, dtype=np.float64),
-                        rdm1_act,
-                        p2_uncorr_ab,
-                    )
+                    _set_explicit_pair_density(qt_uncorr_ab, mc_pi, rdm1_act, p2_uncorr_ab)
                     bas_uncorr_ab = qt_uncorr_ab.integrate_basins(**grid_kw)
                     inter_repulsion = bas_uncorr_ab['sum_E_IQA'] - bas_sa['sum_E_IQA']
                     self.assertAlmostEqual(
@@ -561,6 +586,55 @@ B    I
         bas_cave = qt_cave.integrate_basins(n_theta=22, n_phi=44, n_rad=44, compute_iqa=False)
         self.assertAlmostEqual(bas_cave['atoms'][0]['N'], 5.500, delta=0.002)
         self.assertAlmostEqual(bas_cave['atoms'][1]['N'], 5.500, delta=0.002)
+
+    def test_asymmetric_density_on_symmetric_frame_is_not_copied(self):
+        # H2+ with the protons 20 bohr apart and the electron on the first one:
+        # the density near the centroid is zero to every digit, so a symmetry
+        # test sampled there accepts the inversion although the density has none
+        mol = gto.M(atom='H 0 0 -10; H 0 0 10', unit='Bohr', basis='sto-3g',
+                    charge=1, spin=1, verbose=0)
+        mf = scf.ROHF(mol)
+        s11 = mol.intor('int1e_ovlp')[0, 0]
+        mf.mo_coeff = np.array([[1.0 / np.sqrt(s11), 0.0], [0.0, 1.0]])
+        mf.mo_occ = np.array([1.0, 0.0])
+        mf.mo_energy = np.zeros(2)
+        mf.e_tot = 0.0
+        q = QTAIM(mf, use_2rdm=False)
+        with self.assertWarns(RuntimeWarning):  # the empty proton has no maximum
+            res = q.integrate_basins(n_theta=24, n_phi=48, n_rad=40, compute_iqa=False)
+        self.assertEqual(res['n_unique_computed'], 2)
+        self.assertAlmostEqual(res['atoms'][0]['N'], 1.0, delta=1e-4)
+        self.assertAlmostEqual(res['atoms'][1]['N'], 0.0, delta=1e-4)
+        self.assertAlmostEqual(res['sum_N'], 1.0, delta=1e-4)
+        self.assertFalse(res['converged'])
+
+    def test_crystal_cells_refused_or_unclassified_by_libqtaim(self):
+        # libqtaim >= 1.7.1 refuses cells whose lattice sums would be cut short, and a
+        # lattice of zero volume, and builds no default cell in their place
+        with self.assertRaisesRegex(RuntimeError, 'cut short'):
+            QTAIMCrystal.create_bcc_li(5.5)
+        with self.assertRaisesRegex(RuntimeError, 'cut short'):
+            QTAIMCrystal.create_rocksalt_lih(7.0)
+        with self.assertRaisesRegex(RuntimeError, 'positive finite'):
+            QTAIMCrystal.from_caveman([3.0], [[0.0, 0.0, 0.0]], np.diag([5.0, 5.0, 0.0]))
+
+        # an even k grid is not mapped onto itself by the cubic group: no torus counts,
+        # the full sphere is integrated and r_bcp is NaN
+        cr = QTAIMCrystal.create_rocksalt_lih(7.716, nk_mp=4)
+        with self.assertRaisesRegex(RuntimeError, 'status -8'):
+            cr.torus_topology()
+        cell = cr.integrate_cell(n_theta=6, n_phi=12, n_rad=10)
+        self.assertTrue(all(np.isnan(atom['r_bcp']) for atom in cell['atoms']))
+        cr.close()
+
+        # above 22/sqrt(3) bohr the rock-salt lattice sums drop hydrogen images
+        with self.assertWarnsRegex(RuntimeWarning, 'hydrogen images'):
+            QTAIMCrystal.create_rocksalt_lih(13.0, nk_mp=3).close()
+
+        # from_caveman uses only the cell volume: other atoms get a built-in model
+        fcc = 4.0 * (np.ones((3, 3)) - np.eye(3))
+        with self.assertWarnsRegex(RuntimeWarning, 'atoms are not used'):
+            QTAIMCrystal.from_caveman([6.0, 6.0], [[0.0, 0.0, 0.0], [2.0, 2.0, 2.0]], fcc).close()
 
     def test_periodic_auto_kgrid_and_caveman_solids_and_slab(self):
         # 1. 2D Slab in pyscf.pbc.gto.Cell (vacuum along z = 28.0 bohr > 12.0 bohr => d = 2, N_z = 1)

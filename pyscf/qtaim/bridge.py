@@ -23,6 +23,8 @@ library (`pyscf/lib/qtaim/QTAIM.{h,c}`).
 import ctypes
 from ctypes import c_char_p, c_double, c_int32, c_int64, c_void_p, POINTER
 import os
+import tempfile
+import warnings
 import numpy as np
 import scipy.linalg
 
@@ -65,6 +67,32 @@ QTAIM_ERR_RANGE = -3
 QTAIM_ERR_IO = -4
 QTAIM_ERR_PARSE = -5
 QTAIM_ERR_CONVERGE = -6
+QTAIM_ERR_UNSUPPORTED = -8
+
+QTAIM_XC_UNAVAILABLE = 5
+
+# The two built-in crystal models of libqtaim >= 1.7.1: the constructors refuse a
+# lattice constant at or below these (the lattice sums would be cut short) and put
+# no default cell in its place; above the rock-salt maximum, 22/sqrt(3) bohr, the
+# lattice sums drop hydrogen images and basin populations are wrong with QTAIM_OK
+_BCC_LI_REFUSED_A = 5.728312
+_ROCKSALT_LIH_REFUSED_A = 7.137742
+_ROCKSALT_LIH_MAX_A = 22.0 / 3.0**0.5
+
+_STATUS_TEXT = {
+    QTAIM_ERR_ARG: 'invalid argument or input value',
+    QTAIM_ERR_NOMEM: 'out of memory',
+    QTAIM_ERR_RANGE: 'out of range',
+    QTAIM_ERR_IO: 'input/output error',
+    QTAIM_ERR_PARSE: 'incomplete or inconsistent data',
+    QTAIM_ERR_CONVERGE: 'not converged',
+    QTAIM_ERR_UNSUPPORTED: ('unsupported: the data cannot be represented, or do not '
+                            'determine the requested quantity'),
+}
+
+
+def _status_text(rc):
+    return f'status {rc}: {_STATUS_TEXT.get(rc, "unknown status")}'
 
 QTAIM_CP_DEGENERATE = 0
 QTAIM_CP_ATTRACTOR = 1
@@ -267,6 +295,18 @@ def _bind_libqtaim(dll):
         c_int32, c_int32, POINTER(QTAIMAtomResult), _p_i32, _p_f64, _p_f64,
     ]
     dll.qtaim_integrate_basins_sym.restype = c_int32
+
+    dll.qtaim_wfn_xc_info.argtypes = [c_void_p, _p_i32, _p_f64, _p_f64]
+    dll.qtaim_wfn_xc_info.restype = c_int32
+
+    # host adapter (lib/qtaim/qtaim_host_basins.c): every atom integrated by itself
+    # with tol_E = 3e-4, keeping each basin's convergence report
+    dll.qtaim_host_integrate_basins.argtypes = [
+        c_void_p, c_void_p, _p_f64, _p_f64, c_int32, c_int32, c_int32, c_int32,
+        c_int32, c_int32, POINTER(QTAIMAtomResult), _p_i32, _p_f64, _p_f64,
+        _p_f64, _p_i32,
+    ]
+    dll.qtaim_host_integrate_basins.restype = c_int32
 
     dll.qtaim_integrate_basins.argtypes = [
         c_void_p, c_void_p, c_int32, c_int32, c_int32, c_int32,
@@ -504,6 +544,27 @@ class QTAIMContext:
 # Periodic Crystal Wrapper (qtaim_crystal *)
 # ---------------------------------------------------------------------------
 
+def _crystal_refusal(call, a_bohr, refused_a):
+    '''Why a crystal constructor of libqtaim >= 1.7.1 returned NULL.'''
+    if not (np.isfinite(a_bohr) and a_bohr > 0.0):
+        why = ('the lattice constant is not a positive finite number (a lattice of zero '
+               'volume, such as a slab or a wire, gives zero)')
+    elif a_bohr <= refused_a:
+        why = (f'the lattice sums of the model would be cut short for a <= {refused_a} bohr; '
+               'libqtaim >= 1.7.1 refuses such cells and builds no default cell in their place')
+    else:
+        why = 'the model could not be built'
+    return f'{call} returned NULL for a = {a_bohr:.6f} bohr: {why}'
+
+
+def _warn_large_rocksalt(a_bohr):
+    if a_bohr > _ROCKSALT_LIH_MAX_A:
+        warnings.warn(
+            f'QTAIM rock-salt LiH at a = {a_bohr:.4f} bohr: above 22/sqrt(3) = 12.70 bohr the '
+            'lattice sums drop hydrogen images and the basin populations are wrong',
+            RuntimeWarning, stacklevel=3)
+
+
 class QTAIMCrystal:
     '''Wrapper around ``qtaim_crystal *`` for periodic Bloch solids, Wigner-Seitz
     zero-flux verification, 3-torus topology, and cell basin integration.
@@ -518,16 +579,39 @@ class QTAIMCrystal:
 
     @classmethod
     def create_bcc_li(cls, a_bohr=6.597, nk_mp=QTAIM_KGRID_AUTO, ctx=None):
+        '''Built-in BCC lithium model with conventional lattice constant ``a_bohr``.
+        Raises RuntimeError where ``libqtaim`` refuses the cell: ``a_bohr`` not a
+        positive finite number, or ``a_bohr <= 5.728312``.
+        '''
         ptr = _libqtaim.qtaim_crystal_create_bcc_li(float(a_bohr), int(nk_mp))
+        if not ptr:
+            raise RuntimeError(_crystal_refusal(
+                'qtaim_crystal_create_bcc_li', float(a_bohr), _BCC_LI_REFUSED_A))
         return cls(ptr, ctx=ctx, n_basis_atoms=1)
 
     @classmethod
     def create_rocksalt_lih(cls, a_bohr=7.716, nk_mp=QTAIM_KGRID_AUTO, ctx=None):
+        '''Built-in rock-salt LiH model with conventional lattice constant ``a_bohr``.
+        Raises RuntimeError where ``libqtaim`` refuses the cell: ``a_bohr`` not a
+        positive finite number, or ``a_bohr <= 7.137742``.  Above 12.70 bohr the
+        populations are wrong and a RuntimeWarning is issued.
+        '''
         ptr = _libqtaim.qtaim_crystal_create_rocksalt_lih(float(a_bohr), int(nk_mp))
+        if not ptr:
+            raise RuntimeError(_crystal_refusal(
+                'qtaim_crystal_create_rocksalt_lih', float(a_bohr), _ROCKSALT_LIH_REFUSED_A))
+        _warn_large_rocksalt(float(a_bohr))
         return cls(ptr, ctx=ctx, n_basis_atoms=2)
 
     @classmethod
     def from_caveman(cls, atomic_Z, atom_xyz_bohr, lattice_bohr, ctx=None):
+        '''One of the two built-in models: BCC Li for one atom, rock-salt LiH
+        otherwise, with the lattice constant ``(2V)^(1/3)`` or ``(4V)^(1/3)`` from
+        the cell volume ``V``.  The atoms and the cell shape are not used (a
+        RuntimeWarning is issued when they are not those of the model).  Raises
+        RuntimeError where ``libqtaim`` refuses the cell: a cell too small for the
+        model, or a lattice of zero volume (a slab or a wire).
+        '''
         z_arr, z_p = _as_f64_ptr(atomic_Z)
         xyz_arr, xyz_p = _as_f64_ptr(np.asarray(atom_xyz_bohr, dtype=np.float64).reshape(-1, 3))
         lat_arr, lat_p = _as_f64_ptr(np.asarray(lattice_bohr, dtype=np.float64).reshape(3, 3))
@@ -535,6 +619,20 @@ class QTAIMCrystal:
         ptr = _libqtaim.qtaim_crystal_from_caveman(n_at, z_p, xyz_p, lat_p)
         _ = (z_arr, xyz_arr, lat_arr)
         n_bas = 1 if n_at == 1 else 2
+        volume = abs(float(np.linalg.det(lat_arr.reshape(3, 3))))
+        a_model = float(np.cbrt((2.0 if n_at == 1 else 4.0) * volume))
+        if not ptr:
+            raise RuntimeError(_crystal_refusal(
+                'qtaim_crystal_from_caveman', a_model,
+                _BCC_LI_REFUSED_A if n_at == 1 else _ROCKSALT_LIH_REFUSED_A))
+        z_model = [3] if n_at == 1 else [1, 3]
+        if sorted(int(round(z)) for z in z_arr.ravel()) != z_model:
+            warnings.warn(
+                'QTAIM: the crystal handle is libqtaim\'s built-in '
+                f'{"BCC Li" if n_at == 1 else "rock-salt LiH"} model at a = {a_model:.4f} bohr '
+                'from the cell volume; the given atoms are not used', RuntimeWarning, stacklevel=2)
+        if n_at > 1:
+            _warn_large_rocksalt(a_model)
         return cls(ptr, ctx=ctx, n_basis_atoms=n_bas)
 
     def kgrid_info(self):
@@ -594,13 +692,24 @@ class QTAIMCrystal:
         return {'max_flux_111': float(flux2[0]), 'max_flux_100': float(flux2[1])}
 
     def torus_topology(self):
+        '''Critical points per primitive cell, ``chi = n - b + r - c``.  Raises
+        RuntimeError (status -8, nothing computed) where the cubic group does not
+        map the lattice, the atoms and the k set, with its weights and band
+        occupations, onto themselves (a rock-salt cell with an even number of k
+        points per axis, for instance).  A RuntimeWarning is issued when ``chi`` is
+        not 0, which happens for large cells: the counts are then wrong.
+        '''
         nbrc = np.zeros(4, dtype=np.int32)
         euler = c_int32(0)
         rc = int(_libqtaim.qtaim_crystal_torus_topology(
             self._ptr, nbrc.ctypes.data_as(_p_i32), ctypes.byref(euler)
         ))
         if rc != QTAIM_OK:
-            raise RuntimeError(f'qtaim_crystal_torus_topology failed ({rc})')
+            raise RuntimeError(f'qtaim_crystal_torus_topology failed, {_status_text(rc)}')
+        if int(euler.value) != 0:
+            warnings.warn(
+                f'QTAIM crystal torus topology: chi = {int(euler.value)}, not 0; '
+                'these critical points are wrong', RuntimeWarning, stacklevel=2)
         return {
             'counts_nbrc': (int(nbrc[0]), int(nbrc[1]), int(nbrc[2]), int(nbrc[3])),
             'n': int(nbrc[0]),
@@ -611,6 +720,11 @@ class QTAIMCrystal:
         }
 
     def integrate_cell(self, n_theta=20, n_phi=40, n_rad=32, sym_mode=QTAIM_SYM_MAXIMAL):
+        '''Basins of the atoms of the primitive cell.  ``QTAIM_SYM_MAXIMAL`` uses
+        one octant times eight only where the cubic group passes the tests of
+        :meth:`torus_topology`; otherwise both modes integrate the full sphere and
+        ``r_bcp`` is NaN.
+        '''
         atoms_flat = np.zeros((self.n_basis_atoms, 8), dtype=np.float64)
         summary = np.zeros(3, dtype=np.float64)
         rc = int(_libqtaim.qtaim_crystal_integrate_cell_flat(
@@ -624,7 +738,7 @@ class QTAIMCrystal:
             summary.ctypes.data_as(_p_f64),
         ))
         if rc != QTAIM_OK:
-            raise RuntimeError(f'qtaim_crystal_integrate_cell_flat failed ({rc})')
+            raise RuntimeError(f'qtaim_crystal_integrate_cell_flat failed, {_status_text(rc)}')
         atoms = []
         for ia in range(self.n_basis_atoms):
             row = atoms_flat[ia]
@@ -837,6 +951,7 @@ class QTAIM:
         self.permutation_repaired = False
         self.edf_info = None
         self._wfx_export_bundle = None
+        self._nuclei = None
 
         if _raw_ptr is not None:
             self._ptr = _raw_ptr
@@ -876,7 +991,7 @@ class QTAIM:
         )
         if not ptr or int(stat_c.value) != QTAIM_OK:
             raise RuntimeError(
-                f'qtaim_wfn_load_file({path!r}) failed with status {int(stat_c.value)}'
+                f'qtaim_wfn_load_file({path!r}) failed, {_status_text(int(stat_c.value))}'
             )
         self._ptr = ptr
         self.file_format = int(fmt_c.value)
@@ -962,9 +1077,10 @@ class QTAIM:
         _ = (z_arr, xyz_arr, ctr0_arr, typ_arr, lxyz_arr, exp_arr, occ_arr, C_arr, rdm_arr)
         if not ptr or int(stat_c.value) != QTAIM_OK:
             raise RuntimeError(
-                f'qtaim_wfn_create_raw_prims failed with status {int(stat_c.value)}'
+                f'qtaim_wfn_create_raw_prims failed, {_status_text(int(stat_c.value))}'
             )
         self._ptr = ptr
+        self._nuclei = (z_arr.copy(), np.array(xyz_arr, dtype=np.float64).reshape(-1, 3))
         self.orthonormality_error = float(oerr_c.value)
         self.permutation_repaired = bool(rep_c.value)
 
@@ -995,7 +1111,7 @@ class QTAIM:
         ))
         _ = (in_keep, ac_keep, C_keep, d1_keep, p2_keep)
         if rc != QTAIM_OK:
-            raise RuntimeError(f'qtaim_wfn_set_active_2rdm failed with status {rc}')
+            raise RuntimeError(f'qtaim_wfn_set_active_2rdm failed, {_status_text(rc)}')
 
     def _set_cumulant_modes(self, lambdas, ao_mats):
         l_keep, l_p = _as_f64_ptr(lambdas)
@@ -1005,7 +1121,7 @@ class QTAIM:
         ))
         _ = (l_keep, m_keep)
         if rc != QTAIM_OK:
-            raise RuntimeError(f'qtaim_wfn_set_cumulant_modes failed with status {rc}')
+            raise RuntimeError(f'qtaim_wfn_set_cumulant_modes failed, {_status_text(rc)}')
 
     def _init_from_pyscf(self, obj, state, use_2rdm, restore_ecp_edf, edf_primitives):
         from pyscf.mcscf.krgasscf import KRGASSCF
@@ -1615,6 +1731,18 @@ class QTAIM:
             'L_density': (K_kin - G_kin) if (G_kin is not None and K_kin is not None) else None,
         }
 
+    @property
+    def iqa_available(self):
+        '''False when the data of this wavefunction do not determine the pair density
+        (for instance fractional occupations without a 2-RDM, or spinor rows without
+        explicit cumulant modes): ``libqtaim`` then computes no IQA quantity.
+        '''
+        tier = c_int32(0)
+        rc = int(_libqtaim.qtaim_wfn_xc_info(self._ptr, ctypes.byref(tier), None, None))
+        if rc != QTAIM_OK:
+            raise RuntimeError(f'qtaim_wfn_xc_info failed, {_status_text(rc)}')
+        return int(tier.value) != QTAIM_XC_UNAVAILABLE
+
     def eval_maxwell_fields(self, coords_bohr, punctured_atom=0):
         '''Evaluate analytical McMurchie-Davidson / Boys-Hermite electrostatic
         potentials, electric fields, and 3D punctured-Maxwell IQA integrand `u_IQA,A(r)`.
@@ -1627,6 +1755,13 @@ class QTAIM:
         E_e = np.zeros((n_pts, 3), dtype=np.float64)
         u_iqa = np.zeros(n_pts, dtype=np.float64)
 
+        want_u = int(punctured_atom) >= 0
+        have_u = not want_u or self.iqa_available
+        if not have_u:
+            u_iqa[:] = np.nan
+            warnings.warn('QTAIM: the pair density is undetermined; u_iqa is NaN',
+                          RuntimeWarning, stacklevel=2)
+
         rc = int(_libqtaim.qtaim_eval_maxwell_fields_batch(
             self._ctx.ptr,
             self._ptr,
@@ -1637,10 +1772,10 @@ class QTAIM:
             E_tot.ctypes.data_as(_p_f64),
             phi_e.ctypes.data_as(_p_f64),
             E_e.ctypes.data_as(_p_f64),
-            u_iqa.ctypes.data_as(_p_f64),
+            u_iqa.ctypes.data_as(_p_f64) if have_u else None,
         ))
         if rc != QTAIM_OK:
-            raise RuntimeError(f'qtaim_eval_maxwell_fields_batch failed ({rc})')
+            raise RuntimeError(f'qtaim_eval_maxwell_fields_batch failed, {_status_text(rc)}')
         return {
             'phi_tot': phi_tot,
             'E_tot': E_tot,
@@ -1656,8 +1791,14 @@ class QTAIM:
             self._ptr, seed_p, float(krawczyk_box_halfwidth), ctypes.byref(cp)
         ))
         _ = seed_arr
+        if rc == QTAIM_ERR_CONVERGE:
+            last = _cp_struct_to_dict(cp)
+            raise RuntimeError(
+                'qtaim_refine_and_certify_cp: Newton refinement from this seed did not '
+                f'converge ({_status_text(rc)}); the last iterate {last["xyz"]} is not a '
+                'critical point. Try a seed closer to one.')
         if rc != QTAIM_OK:
-            raise RuntimeError(f'qtaim_refine_and_certify_cp failed ({rc})')
+            raise RuntimeError(f'qtaim_refine_and_certify_cp failed, {_status_text(rc)}')
         return _cp_struct_to_dict(cp)
 
     def find_critical_points(self, max_cps=128):
@@ -1674,7 +1815,11 @@ class QTAIM:
             ctypes.byref(euler),
         ))
         if n_found < 0:
-            raise RuntimeError(f'qtaim_find_critical_points failed ({n_found})')
+            raise RuntimeError(f'qtaim_find_critical_points failed, {_status_text(n_found)}')
+        if int(euler.value) != 1:
+            warnings.warn(
+                f'QTAIM critical-point search: Poincare-Hopf sum is {int(euler.value)}, not 1; '
+                'critical points are missing', RuntimeWarning, stacklevel=2)
         cps = [_cp_struct_to_dict(cp_buf[i]) for i in range(n_found)]
         return {
             'cps': cps,
@@ -1704,6 +1849,32 @@ class QTAIM:
             raise RuntimeError(f'qtaim_trace_bond_path failed ({n_pts})')
         return {'path_xyz': path[:n_pts].copy(), 'terminal_atom': int(term_atom.value)}
 
+    def _nuclear_framework(self):
+        '''``(Z, xyz_bohr)`` of the loaded wavefunction, for the atom records of the
+        host basin integration.  For a handle read from a file they come from a
+        temporary QTAIM-WFX-3.0 export.
+        '''
+        if self._nuclei is None:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, 'nuclei.wfx')
+                rc = int(_libqtaim.qtaim_wfn_write_wfx3(self._ptr, path.encode('utf-8')))
+                if rc != QTAIM_OK:
+                    raise RuntimeError(f'qtaim_wfn_write_wfx3 failed ({rc})')
+                with open(path, encoding='utf-8') as fh:
+                    text = fh.read()
+
+            # only the two nuclear sections; the C writer omits blocks that
+            # wfx_format.read_wfx requires
+            def _section(tag):
+                body = text.split(f'<{tag}>', 1)[1].split(f'</{tag}>', 1)[0]
+                return np.array([float(x.replace('D', 'E')) for x in body.split()])
+
+            self._nuclei = (
+                _section('Nuclear Charges'),
+                _section('Nuclear Cartesian Coordinates').reshape(-1, 3),
+            )
+        return self._nuclei
+
     def integrate_basins(
         self,
         n_theta=24,
@@ -1714,17 +1885,40 @@ class QTAIM:
         unfold_full_orbit=True,
     ):
         '''Integrate zero-flux atomic basins and local 3D punctured-Maxwell IQA
-        energies (`CONVENTIONS.md` Principles 1, 2, 4, 5).
+        energies (`CONVENTIONS.md` Principles 2, 4, 5).
+
+        Every atom is integrated by itself: ``sym_mode`` is accepted and
+        ignored, and ``n_unique_computed`` is the number of atoms.  libqtaim 1.7.1
+        uses no molecular symmetry (1.6.0 and 1.7.0 tested it at two points only
+        and could copy atoms of asymmetric densities or cut basins at false mirror
+        planes).
+
+        Each atom carries the achieved radial and angular error estimates and a
+        ``converged`` flag; the result's ``converged`` is True only if every
+        basin met the tolerances (5e-5 e, 3e-4 Ha, 400000 rays per atom), and a
+        ``RuntimeWarning`` is issued otherwise.
+
+        With ``compute_iqa`` on a wavefunction whose pair density is undetermined
+        (see :attr:`iqa_available`) the basins are integrated without IQA:
+        ``V_IQA``, ``E_IQA`` and ``sum_E_IQA`` are NaN, ``iqa_available`` is False
+        and a ``RuntimeWarning`` is issued.
         '''
         nat = self.natoms
         atoms_c = (QTAIMAtomResult * nat)()
         n_uniq = c_int32(0)
         delta_pair = np.zeros((nat, nat), dtype=np.float64)
         summary = np.zeros(4, dtype=np.float64)
+        report = np.zeros((nat, 9), dtype=np.float64)
+        n_unconv = c_int32(0)
+        z_arr, xyz_arr = self._nuclear_framework()
+        z_arr, z_p = _as_f64_ptr(z_arr)
+        xyz_arr, xyz_p = _as_f64_ptr(xyz_arr)
 
-        rc = int(_libqtaim.qtaim_integrate_basins_sym(
+        rc = int(_libqtaim.qtaim_host_integrate_basins(
             self._ctx.ptr,
             self._ptr,
+            z_p,
+            xyz_p,
             int(n_theta),
             int(n_phi),
             int(n_rad),
@@ -1735,12 +1929,40 @@ class QTAIM:
             ctypes.byref(n_uniq),
             delta_pair.ctypes.data_as(_p_f64),
             summary.ctypes.data_as(_p_f64),
+            report.ctypes.data_as(_p_f64),
+            ctypes.byref(n_unconv),
         ))
-        if rc != QTAIM_OK:
-            raise RuntimeError(f'qtaim_integrate_basins_sym failed ({rc})')
+        _ = (z_arr, xyz_arr)
+        if rc not in (QTAIM_OK, QTAIM_ERR_UNSUPPORTED):
+            raise RuntimeError(f'qtaim_host_integrate_basins failed, {_status_text(rc)}')
+        if rc == QTAIM_ERR_UNSUPPORTED:
+            warnings.warn(
+                'QTAIM: IQA is not available (the data do not determine the pair density); '
+                'V_IQA, E_IQA and sum_E_IQA are NaN', RuntimeWarning, stacklevel=2)
 
         atoms = [_atom_struct_to_dict(atoms_c[i]) for i in range(nat)]
+        for i, atom in enumerate(atoms):
+            if report[i, 5] == 0:
+                continue  # not integrated (unfold_full_orbit=False)
+            atom.update({
+                'radial_error_N': float(report[i, 0]),
+                'radial_error_L': float(report[i, 1]),
+                'radial_error_E': float(report[i, 2]),
+                'angular_error_N': float(report[i, 3]),
+                'angular_error_E': float(report[i, 4]),
+                'n_rays': int(report[i, 5]),
+                'n_unconverged_panels': int(report[i, 7]),
+                'converged': bool(report[i, 8]),
+            })
+        if n_unconv.value:
+            bad = [i for i, a in enumerate(atoms) if a.get('converged') is False]
+            warnings.warn(
+                f'QTAIM basin integration did NOT converge for atoms {bad} (0-based); '
+                'their values and the sums are outside tolerance', RuntimeWarning, stacklevel=2)
         return {
+            'converged': n_unconv.value == 0,
+            'n_unconverged_atoms': int(n_unconv.value),
+            'iqa_available': bool(compute_iqa) and rc == QTAIM_OK,
             'atoms': atoms,
             'n_unique_computed': int(n_uniq.value),
             'N_closure_error': float(summary[0]),

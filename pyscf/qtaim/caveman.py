@@ -194,6 +194,9 @@ def caveman_qtaim(
       :math:`> 12` bohr), constructs a point-group-preserving :math:`\Gamma`-centered
       odd :math:`k`-mesh, and automatically upgrades :math:`R_k = 30 \to 50` bohr when
       the Bloch band gap satisfies :math:`\Delta\varepsilon_{\mathrm{gap}} \le 0.02\;\mathrm{Ha}`.
+      For :math:`d = 3` with one or two atoms and ``is_metallic`` unset, the crystal handle is
+      one of libqtaim's two built-in models (BCC Li or rock-salt LiH) made from the cell
+      volume only, and compressed cells are refused: see :meth:`QTAIMCrystal.from_caveman`.
     - **Molecular inputs** (:math:`d = 0`):
       Builds a tight-nucleus real spherical-harmonic GTO basis (`cart = False`) and solves
       analytical McMurchie-Davidson RHF/ROHF (`qtaim_wfn_from_caveman`, or PySCF spherical
@@ -291,9 +294,12 @@ def caveman_qtaim(
     _ = (z_arr, xyz_arr)
     if not ptr:
         ctx.close()
-        raise RuntimeError('qtaim_wfn_from_caveman returned NULL')
+        raise RuntimeError('qtaim_wfn_from_caveman returned NULL (SCF did not converge, '
+                           'or the input was rejected)')
 
     res = QTAIM(None, _raw_ptr=ptr, _ctx=ctx)
+    res._nuclei = (np.array(z_arr, dtype=np.float64),
+                   np.array(coords_bohr, dtype=np.float64).reshape(-1, 3))
     res.scf_energy = float(e_scf.value)
     res.cart = False
     return res

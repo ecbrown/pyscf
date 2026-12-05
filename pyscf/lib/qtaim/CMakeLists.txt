@@ -15,7 +15,7 @@
 find_package(Threads REQUIRED)
 find_package(LAPACK QUIET)
 
-add_library(qtaim SHARED QTAIM.c)
+add_library(qtaim SHARED QTAIM.c qtaim_host_basins.c)
 
 set_target_properties(qtaim PROPERTIES
   C_STANDARD 17
