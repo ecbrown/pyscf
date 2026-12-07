@@ -43,7 +43,7 @@ PGA_WFX_VERSION = 'PGA-WFX-2.0'
 PGA_WFX_GENERATOR = 'PYSCF'
 
 # Canonical Keith <Primitive Types> 1..84 (S..I) -> (lx, ly, lz) Cartesian exponents
-# Matches qtaim_keith_type_to_lxyz in QTAIM.h / CONVENTIONS.md Section 4.2
+# Matches qtaim_keith_type_to_lxyz in qtaim.h / CONVENTIONS.md Section 4.2
 AIMALL_TYPE_POWERS = {
     # S (1)
     1: (0, 0, 0),
@@ -85,7 +85,7 @@ POWERS_TO_AIMALL_TYPE = {v: k for k, v in AIMALL_TYPE_POWERS.items()}
 
 def lxyz_to_keith_type(lx, ly, lz):
     '''Canonical Keith primitive type integer for Cartesian exponents (lx, ly, lz).
-    Matches ``qtaim_lxyz_to_keith_type`` in ``QTAIM.h`` for all angular momenta ``l >= 0``.
+    Matches ``qtaim_lxyz_to_keith_type`` in ``qtaim.h`` for all angular momenta ``l >= 0``.
     '''
     lx, ly, lz = int(lx), int(ly), int(lz)
     if lx < 0 or ly < 0 or lz < 0:

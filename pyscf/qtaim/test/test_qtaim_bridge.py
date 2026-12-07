@@ -268,7 +268,7 @@ def _set_explicit_pair_density(qt, mc, rdm1_act, rdm2_act=None):
 class TestPySCFQTAIMBridge(unittest.TestCase):
 
     def test_libqtaim_abi_and_keith_1_to_84_wfx3(self):
-        self.assertEqual(get_version(), (1, 7, 1))
+        self.assertEqual(get_version(), (2, 0, 0))
         self.assertTrue(has_openmp())
         self.assertEqual(linalg_tier(), QTAIM_LINALG_SYSTEM)
         self.assertEqual(len(wfx_format.AIMALL_TYPE_POWERS), 84)

@@ -17,7 +17,7 @@
 Direct in-memory ``ctypes`` bridge between PySCF wavefunctions (`SCF`, `FCI`,
 `CASSCF` / `SA-CASSCF`, `KRGASSCF` / `KRCASSCF` / `KRRASSCF` / `KUGASSCF`,
 `X2C` / `4c-DHF`, and ECP `<EDF>` core restoration) and the ISO C17 ``libqtaim``
-library (`pyscf/lib/qtaim/QTAIM.{h,c}`).
+library (`pyscf/lib/qtaim/qtaim.{h,c}`).
 '''
 
 import ctypes
@@ -36,7 +36,7 @@ from pyscf import fci
 from pyscf.tools import wfx_format
 
 # ---------------------------------------------------------------------------
-# Public QTAIM.h Constants
+# Public qtaim.h Constants
 # ---------------------------------------------------------------------------
 
 QTAIM_KGRID_AUTO = 0
@@ -110,7 +110,7 @@ _CP_TYPE_NAMES = {
 
 
 # ---------------------------------------------------------------------------
-# C17 Struct Layouts Matching QTAIM.h
+# C17 Struct Layouts Matching qtaim.h
 # ---------------------------------------------------------------------------
 
 class QTAIMCP(ctypes.Structure):
