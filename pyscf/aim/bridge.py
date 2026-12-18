@@ -94,6 +94,21 @@ def _status_text(rc):
     return f'status {rc}: {_STATUS_TEXT.get(rc, "unknown status")}'
 
 
+_IGNORED_GRID_NOTE = (
+    'libaim 0.0.2 integrates basins adaptively; {names} is ignored (the fixed '
+    'quadrature grids of libaim 0.0.1 no longer exist)'
+)
+
+
+def _warn_ignored_grid(n_theta, n_phi, n_rad):
+    '''DeprecationWarning for fixed-grid arguments that libaim 0.0.2 ignores.'''
+    given = [name for name, value in
+             (('n_theta', n_theta), ('n_phi', n_phi), ('n_rad', n_rad)) if value is not None]
+    if given:
+        warnings.warn(_IGNORED_GRID_NOTE.format(names=', '.join(given)),
+                      DeprecationWarning, stacklevel=3)
+
+
 AIM_CP_DEGENERATE = 0
 AIM_CP_ATTRACTOR = 1
 AIM_CP_BOND = 2
@@ -298,34 +313,19 @@ def _bind_libaim(dll):
     dll.aim_eval_maxwell_fields_batch.restype = c_int32
 
     # 8. Basin + IQA integration
-    dll.aim_integrate_basins_sym.argtypes = [
-        c_void_p, c_void_p, c_int32, c_int32, c_int32, c_int32,
-        c_int32, c_int32, POINTER(AIMAtomResult), _p_i32, _p_f64, _p_f64,
-    ]
-    dll.aim_integrate_basins_sym.restype = c_int32
-
     dll.aim_wfn_xc_info.argtypes = [c_void_p, _p_i32, _p_f64, _p_f64]
     dll.aim_wfn_xc_info.restype = c_int32
 
     # host adapter (lib/aim/aim_host_basins.c): every atom integrated by itself
-    # with tol_E = 3e-4, keeping each basin's convergence report
+    # with tol_E = 3e-4, keeping each basin's convergence report.  Arguments:
+    # ctx, wfn, Z[natom], xyz[3*natom], compute_bie, sym_mode, unfold_full_orbit,
+    # atoms_out, n_unique_out, delta_pair_out, summary_out4, report_out9[9*natom],
+    # n_unconverged_out.
     dll.aim_host_integrate_basins.argtypes = [
-        c_void_p, c_void_p, _p_f64, _p_f64, c_int32, c_int32, c_int32, c_int32,
-        c_int32, c_int32, POINTER(AIMAtomResult), _p_i32, _p_f64, _p_f64,
-        _p_f64, _p_i32,
+        c_void_p, c_void_p, _p_f64, _p_f64, c_int32, c_int32, c_int32,
+        POINTER(AIMAtomResult), _p_i32, _p_f64, _p_f64, _p_f64, _p_i32,
     ]
     dll.aim_host_integrate_basins.restype = c_int32
-
-    dll.aim_integrate_basins.argtypes = [
-        c_void_p, c_void_p, c_int32, c_int32, c_int32, c_int32,
-        POINTER(AIMAtomResult), _p_f64, _p_f64,
-    ]
-    dll.aim_integrate_basins.restype = c_int32
-
-    dll.aim_integrate_basins_flat.argtypes = [
-        c_void_p, c_void_p, c_int32, c_int32, c_int32, c_int32, _p_f64, _p_f64,
-    ]
-    dll.aim_integrate_basins_flat.restype = c_int32
 
     # 9. Periodic solids & Auto-k
     dll.aim_select_kgrid_auto.argtypes = [
@@ -353,14 +353,14 @@ def _bind_libaim(dll):
     ]
     dll.aim_crystal_eval_density_batch.restype = c_int32
 
-    dll.aim_crystal_verify_ws_zero_flux.argtypes = [c_void_p, c_int32, _p_f64]
+    dll.aim_crystal_verify_ws_zero_flux.argtypes = [c_void_p, _p_f64]
     dll.aim_crystal_verify_ws_zero_flux.restype = c_int32
 
     dll.aim_crystal_torus_topology.argtypes = [c_void_p, _p_i32, _p_i32]
     dll.aim_crystal_torus_topology.restype = c_int32
 
     dll.aim_crystal_integrate_cell_flat.argtypes = [
-        c_void_p, c_void_p, c_int32, c_int32, c_int32, c_int32, _p_f64, _p_f64,
+        c_void_p, c_void_p, c_int32, _p_f64, _p_f64,
     ]
     dll.aim_crystal_integrate_cell_flat.restype = c_int32
 
@@ -728,11 +728,18 @@ class AIMCrystal:
             raise RuntimeError(f'aim_crystal_eval_density_batch failed ({rc})')
         return {'rho': rho, 'grad': grad, 'hess': hess, 'laplacian': lap}
 
-    def verify_ws_zero_flux(self, n_grid_per_face=9):
+    def verify_ws_zero_flux(self, n_grid_per_face=None):
+        '''Largest ``|grad rho . n|`` on the {111} and {100} faces.  libaim 0.0.2
+        quadratures the faces adaptively, so ``n_grid_per_face`` is ignored (kept
+        only so that existing calls still run).
+        '''
+        if n_grid_per_face is not None:
+            warnings.warn(_IGNORED_GRID_NOTE.format(names='n_grid_per_face'),
+                          DeprecationWarning, stacklevel=2)
         dll = _require_libaim()
         flux2 = np.zeros(2, dtype=np.float64)
         rc = int(dll.aim_crystal_verify_ws_zero_flux(
-            self._ptr, int(n_grid_per_face), flux2.ctypes.data_as(_p_f64)
+            self._ptr, flux2.ctypes.data_as(_p_f64)
         ))
         if rc != AIM_OK:
             raise RuntimeError(f'aim_crystal_verify_ws_zero_flux failed ({rc})')
@@ -767,21 +774,21 @@ class AIMCrystal:
             'euler': int(euler.value),
         }
 
-    def integrate_cell(self, n_theta=20, n_phi=40, n_rad=32, sym_mode=AIM_SYM_MAXIMAL):
+    def integrate_cell(self, n_theta=None, n_phi=None, n_rad=None, sym_mode=AIM_SYM_MAXIMAL):
         '''Basins of the atoms of the primitive cell.  ``AIM_SYM_MAXIMAL`` uses
         one octant times eight only where the cubic group passes the tests of
         :meth:`torus_topology`; otherwise both modes integrate the full sphere and
-        ``r_bcp`` is NaN.
+        ``r_bcp`` is NaN.  libaim 0.0.2 integrates adaptively, so ``n_theta``,
+        ``n_phi`` and ``n_rad`` are ignored (kept only so that existing calls
+        still run).
         '''
+        _warn_ignored_grid(n_theta, n_phi, n_rad)
         dll = _require_libaim()
         atoms_flat = np.zeros((self.n_basis_atoms, 8), dtype=np.float64)
         summary = np.zeros(3, dtype=np.float64)
         rc = int(dll.aim_crystal_integrate_cell_flat(
             self._ctx.ptr,
             self._ptr,
-            int(n_theta),
-            int(n_phi),
-            int(n_rad),
             int(sym_mode),
             atoms_flat.ctypes.data_as(_p_f64),
             summary.ctypes.data_as(_p_f64),
@@ -1880,7 +1887,14 @@ class AIM:
             'euler': int(euler.value),
         }
 
-    def trace_bond_path(self, bcp_xyz_bohr, direction_sign=1, step_bohr=0.05, max_steps=400):
+    def trace_bond_path(self, bcp_xyz_bohr, direction_sign=1, step_bohr=0.05, max_steps=400,
+                        max_step_bohr=None):
+        '''Gradient path from a bond critical point.  libaim 0.0.2 advances with an
+        adaptive step bounded by ``max_step_bohr``; ``step_bohr`` is the same bound
+        under its libaim 0.0.1 name and is used when ``max_step_bohr`` is not given.
+        '''
+        if max_step_bohr is not None:
+            step_bohr = max_step_bohr
         dll = _require_libaim()
         bcp_arr, bcp_p = _as_f64_ptr(np.asarray(bcp_xyz_bohr, dtype=np.float64).reshape(3))
         path = np.zeros((int(max_steps), 3), dtype=np.float64)
@@ -1925,16 +1939,23 @@ class AIM:
 
     def integrate_basins(
         self,
-        n_theta=24,
-        n_phi=48,
-        n_rad=40,
+        n_theta=None,
+        n_phi=None,
+        n_rad=None,
         compute_iqa=True,
         sym_mode=AIM_SYM_MAXIMAL,
         unfold_full_orbit=True,
     ):
         '''Integrate zero-flux atomic basins and local 3D punctured-Maxwell IQA
         energies atom by atom via ``aim_host_integrate_basins``.
+
+        libaim 0.0.2 integrates every basin adaptively to the tolerances of the
+        host adapter (0.00005 electrons and 0.0003 hartree per atom), so the
+        fixed grids ``n_theta``, ``n_phi`` and ``n_rad`` of libaim 0.0.1 no longer
+        exist: the three arguments are ignored (kept only so that existing calls
+        still run).  ``sym_mode`` and ``unfold_full_orbit`` are ignored as well.
         '''
+        _warn_ignored_grid(n_theta, n_phi, n_rad)
         dll = _require_libaim()
         nat = self.natoms
         atoms_c = (AIMAtomResult * nat)()
@@ -1952,9 +1973,6 @@ class AIM:
             self._ptr,
             z_p,
             xyz_p,
-            int(n_theta),
-            int(n_phi),
-            int(n_rad),
             1 if compute_iqa else 0,
             int(sym_mode),
             1 if unfold_full_orbit else 0,
@@ -2008,13 +2026,14 @@ class AIM:
 
     def kernel(
         self,
-        n_theta=24,
-        n_phi=48,
-        n_rad=40,
+        n_theta=None,
+        n_phi=None,
+        n_rad=None,
         compute_iqa=True,
         sym_mode=AIM_SYM_MAXIMAL,
     ):
-        '''Run full critical-point topology + zero-flux basin / 3D IQA integration.'''
+        '''Run full critical-point topology + zero-flux basin / 3D IQA integration.
+        ``n_theta``, ``n_phi`` and ``n_rad`` are ignored, see :meth:`integrate_basins`.'''
         topo = self.find_critical_points()
         basins = self.integrate_basins(
             n_theta=n_theta,

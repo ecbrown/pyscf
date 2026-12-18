@@ -33,7 +33,9 @@ Comprehensive integration & physics test suite for ``pyscf.aim`` (optional
 '''
 
 import ctypes
+import hashlib
 import os
+import re
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 try:
     _rt_dll = ctypes.CDLL(None)
@@ -75,6 +77,27 @@ from pyscf.aim import (
     lxyz_to_keith_type_c,
     select_kgrid_auto,
 )
+
+
+_AIM_LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(lib.__file__)), 'aim')
+
+
+def _bundle_header_version():
+    '''``(major, minor, patch)`` of the vendored hosted header ``lib/aim/aim.h``.'''
+    with open(os.path.join(_AIM_LIB_DIR, 'aim.h'), encoding='utf-8') as fh:
+        text = fh.read()
+    return tuple(int(re.search(rf'#define AIM_VERSION_{part}\s+(\d+)', text).group(1))
+                 for part in ('MAJOR', 'MINOR', 'PATCH'))
+
+
+def _read_bundle_stamp():
+    stamp = {}
+    with open(os.path.join(_AIM_LIB_DIR, 'AIM_BUNDLE.stamp'), encoding='utf-8') as fh:
+        for line in fh:
+            key, sep, value = line.partition(': ')
+            if sep:
+                stamp[key.strip()] = value.strip()
+    return stamp
 
 
 class _ExactSymmSpinPureFCI(direct_spin1_symm.FCISolver):
@@ -273,9 +296,20 @@ class TestPySCFAIMBridge(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'ENABLE_AIM=ON'):
                 get_version()
 
+    def test_vendored_bundle_matches_its_provenance_stamp(self):
+        stamp = _read_bundle_stamp()
+        for name in ('aim.c', 'aim.h'):
+            with open(os.path.join(_AIM_LIB_DIR, name), 'rb') as fh:
+                data = fh.read()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), stamp[f'{name}_sha256'], name)
+            self.assertEqual(len(data), int(stamp[f'{name}_bytes']), name)
+        self.assertEqual(
+            '.'.join(str(v) for v in _bundle_header_version()), stamp['aim_version'])
+
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_libaim_abi_and_keith_1_to_84_wfx3(self):
-        self.assertEqual(get_version(), (0, 0, 1))
+        # the loaded library must be the one the vendored header declares
+        self.assertEqual(get_version(), _bundle_header_version())
         self.assertTrue(has_openmp())
         self.assertEqual(linalg_tier(), AIM_LINALG_SYSTEM)
         self.assertEqual(len(wfx_format.AIMALL_TYPE_POWERS), 84)

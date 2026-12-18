@@ -1,0 +1,11 @@
+AIM hosted single-file bundle (tools/bundle_hosted_aim.cmake output) vendored for the optional libaim bridge.
+aim_commit: 4541497e6a024f919663405ce1142a5f230a2757
+aim_branch: develop
+aim_version: 0.0.2
+aim.c_sha256: 0e72bf2f5be2692bf3a7c27b1444b18ce36a30fec6234272071af737415c3221
+aim.c_bytes: 5502859
+aim.h_sha256: e5500cdfb2d50e0e8b5fcc208a68068a9bc998d8fdfa720a048be83ac5f08bc8
+aim.h_bytes: 320739
+built_by: build-dev/hosted of the aim checkout above, 2026-12-18 10:05
+copied: 2026-12-18
+license: MIT, see LICENSE.aim
