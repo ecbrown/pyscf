@@ -23,6 +23,7 @@ import io
 import math
 import os
 import re
+import warnings
 import numpy as np
 import scipy.linalg
 from scipy.sparse import linalg as spla
@@ -4084,6 +4085,9 @@ def export_krgasscf_wfx(
     state_ensemble = []
     scalar_state_rdms = []
     spinor_state_rdms = []
+    # AIM resolves a native root only with its symmetry sector: without point-group symmetry every
+    # state is totally symmetric (A of C1), otherwise PySCF's spinor solver reports no irrep
+    root_symmetry = 'A' if (not getattr(mol, 'symmetry', False) or str(getattr(mol, 'groupname', 'C1')) == 'C1') else None
     for i in range(mc.nroots):
         s_eff = max(0.0, 0.5 * (-1.0 + math.sqrt(max(1.0 + 4.0 * float(s2_arr[i]), 0.0))))
         mult_i = int(round(2.0 * s_eff + 1.0))
@@ -4094,9 +4098,9 @@ def export_krgasscf_wfx(
             'method': f'{mc.hamiltonian_label}-{mc.__class__.__name__}',
             'native_root': i,
             'native_root_index_base': 0,
-            'native_root_resolved': True,
+            'native_root_resolved': root_symmetry is not None,
             'has_native_root': True,
-            'symmetry': None,
+            'symmetry': root_symmetry,
             'spin_sector': str(mc.kramers_mode),
             'mult': max(1, mult_i),
             'has_multiplicity': True,
@@ -4261,6 +4265,13 @@ def export_krgasscf_wfx(
             if matrix.shape != (int(mc.n_spinors), int(mc.n_spinors)):
                 raise ValueError('PySCF transition spinor 1-RDM extent does not match the spinor basis')
             trace_value = complex(np.trace(matrix))
+            # between orthogonal states of one electron number the trace is zero; a transition
+            # whose trace is not is inconsistent and is left out rather than written unverified
+            if abs(trace_value) > 1.0e-9:
+                warnings.warn(
+                    f'PySCF transition spinor 1-RDM {block["bra"]}<-{block["ket"]} has trace '
+                    f'{trace_value:.3e}; it is not exported', RuntimeWarning, stacklevel=2)
+                continue
             record_id = len(generic_archive['tensors'])
             generic_archive['tensors'].append({
                 'record_id': record_id,
@@ -4279,13 +4290,13 @@ def export_krgasscf_wfx(
                 'source_index_convention': None,
                 'source_axis_permutation': None,
                 'metric_convention': 'orthonormal_delta',
-                'label': f'PySCF transition 1-RDM {block["bra"]}<-{block["ket"]}',
+                'label': f'PySCF transition 1-RDM of state {block["bra"]} from state {block["ket"]}',
                 'has_trace': True,
                 'trace': [trace_value.real, trace_value.imag],
-                'has_expected_trace': False,
+                'has_expected_trace': True,
                 'expected_trace': [0.0, 0.0],
-                'trace_tolerance': 1.0e-10,
-                'trace_verified': False,
+                'trace_tolerance': 1.0e-9,
+                'trace_verified': True,
                 'real_values': np.ascontiguousarray(np.real(matrix)).ravel(),
                 'imag_values': np.ascontiguousarray(np.imag(matrix)).ravel(),
             })

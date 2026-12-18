@@ -20,6 +20,9 @@ SCF state, in the WFX and AIM-H5 writers and their readers.
 '''
 
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 import warnings
@@ -33,6 +36,22 @@ from pyscf.tools import aim_operator, aimh5_format, wfx_format
 
 # Absent from every closed set of names the AIM audit evaluates itself
 AUDITED = {'total', 'nuclear_repulsion', 'one_electron', 'two_electron', 'small_small_model'}
+
+
+def _aim_cli():
+    '''The aim command line of release 0.0.2 or later (AIM_BIN, then PATH), or None.'''
+    for path in (os.environ.get('AIM_BIN', ''), shutil.which('aim') or ''):
+        if not (path and os.path.isfile(path) and os.access(path, os.X_OK)):
+            continue
+        try:
+            text = subprocess.run([path, '--version'], check=True, capture_output=True,
+                                  text=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        m = re.match(r'aim (\d+)\.(\d+)\.(\d+)', text)
+        if m and tuple(int(g) for g in m.groups()) >= (0, 0, 2):
+            return path
+    return None
 
 
 def _h2(basis='sto-3g', **kwargs):
@@ -382,6 +401,90 @@ class KnownValues(unittest.TestCase):
             state = hf['rdm/state_catalog/state_00000000000000000000']
             self.assertEqual(int(state['selected'][()]), 1)
             self.assertEqual(int(state['converged'][()]), 1)
+
+    def _catalog_links(self, h5_path):
+        links = []
+        with h5py.File(h5_path, 'r') as hf:
+            cat = hf['rdm/state_catalog']
+            for name in sorted(cat):
+                state = cat[name]
+                sid = int(state['state_id'][()])
+                selected = int(state['selected'][()])
+                glinks = state['links']
+                for lname in sorted(glinks):
+                    link = glinks[lname]
+                    links.append((sid, selected, int(link['rank'][()]),
+                                  aimh5_format._decode_str(link['storage'][()]),
+                                  aimh5_format._decode_str(link['density_kind'][()])))
+        return links
+
+    def test_selected_state_has_one_source_of_its_one_particle_density(self):
+        from pyscf import fci, mcscf
+        mol = _h2(basis='6-31g')
+        mf = scf.RHF(mol).run()
+        solver = fci.FCI(mf)
+        solver.kernel()
+        h5_path = self.path('fci_links.aimh5')
+        aimh5_format.write_aimh5(h5_path, (solver, mf), state=0)
+        rank1 = [lk for lk in self._catalog_links(h5_path) if lk[1] == 1 and lk[2] == 1]
+        self.assertEqual([lk[3] for lk in rank1], ['RDM_BLOCK'])
+        # a determinant has no 1-RDM block: its primary orbitals are the source
+        h5_dhf = self.path('dhf_links.aimh5')
+        aimh5_format.write_aimh5(h5_dhf, self.dhf)
+        rank1 = [lk for lk in self._catalog_links(h5_dhf) if lk[1] == 1 and lk[2] == 1]
+        self.assertEqual(len([lk for lk in rank1 if lk[3] == 'RDM_BLOCK']), 1)
+        # native roots are resolved only with a symmetry sector (C1: A)
+        mc = mcscf.CASSCF(mf, 2, 2).state_average_([0.5, 0.5]).run()
+        h5_sa = self.path('sa_roots.aimh5')
+        aimh5_format.write_aimh5(h5_sa, mc, state=1)
+        with h5py.File(h5_sa, 'r') as hf:
+            for name in hf['rdm/state_catalog']:
+                state = hf['rdm/state_catalog'][name]
+                self.assertEqual(int(state['root_resolved'][()]), 1)
+                self.assertEqual(aimh5_format._decode_str(state['symmetry'][()]), 'A')
+            self.assertEqual([int(hf['rdm/state_catalog'][n]['selected'][()])
+                              for n in sorted(hf['rdm/state_catalog'])], [0, 1])
+            np.testing.assert_allclose(hf['rdm/state_ensemble/weight'][:], [0.5, 0.5], atol=0.0)
+
+    def test_exports_load_in_aim(self):
+        '''Every export of a state kind is read by the aim of release 0.0.2 (state catalog, tensors
+        and links are validated there, and a defect of them is a refusal to load).'''
+        aim_bin = _aim_cli()
+        if aim_bin is None:
+            self.skipTest('no aim of release 0.0.2 or later (AIM_BIN, PATH)')
+        from pyscf import fci, mcscf
+        mol = _h2(basis='6-31g')
+        mf = scf.RHF(mol).run()
+        solver = fci.FCI(mf)
+        solver.kernel()
+        mol_r = gto.M(atom='H 0 0 -1.8; H 0 0 0; H 0 0 1.8', unit='Bohr', basis='sto-3g', spin=1, verbose=0)
+        kr = KRCASSCF(self.dhf, 2, 2, nroots=2, weights=[1.0, 0.0])
+        kr.kernel()
+        mc = mcscf.CASSCF(mf, 2, 2).state_average_([0.5, 0.5]).run()
+        cases = {
+            'rhf': (mf, {}), 'rohf': (scf.ROHF(mol_r).run(), {}), 'uhf': (scf.UHF(mol_r).run(), {}),
+            'fci': ((solver, mf), {'state': 0}), 'sa_root1': (mc, {'state': 1}), 'sa_avg': (mc, {}),
+            'dhf': (self.dhf, {}), 'kr_root1': (kr, {'state': 1}),
+        }
+        for name, (obj, kwargs) in cases.items():
+            h5_path = self.path(f'load_{name}.aimh5')
+            wfx_path = self.path(f'load_{name}.wfx')
+            aimh5_format.write_aimh5(h5_path, obj, **kwargs)
+            aimh5_format.aimh5_to_wfx(h5_path, wfx_path)
+            for path in (h5_path, wfx_path):
+                done = subprocess.run([aim_bin, 'inspect', path], capture_output=True, text=True, timeout=300)
+                self.assertEqual(done.returncode, 0, f'{name} {os.path.basename(path)}: {done.stdout}{done.stderr}')
+                self.assertNotIn('ERROR', done.stdout + done.stderr)
+        # the direct KRGASSCF WFX writer too (transition tensors with verified traces)
+        direct = self.path('kr_direct.wfx')
+        wfx_format.export_krgasscf_wfx(direct, kr, state=1)
+        done = subprocess.run([aim_bin, 'inspect', direct], capture_output=True, text=True, timeout=300)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        data = wfx_format.read_wfx(direct)
+        for tensor in data['rdm_archive']['tensors']:
+            self.assertNotIn('<', str(tensor['label']))
+            if tensor['density_kind'] == 'TRANSITION':
+                self.assertTrue(tensor['trace_verified'])
 
     def test_write_wfx_accepts_state_and_title_of_an_object(self):
         mol = _h2(basis='6-31g')

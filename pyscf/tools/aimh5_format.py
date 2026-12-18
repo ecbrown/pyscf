@@ -1764,6 +1764,14 @@ def _root_metadata(
             except (AttributeError, KeyError, TypeError, ValueError):
                 symmetry = None
 
+    # AIM resolves a native root only together with its symmetry sector. Without point-group
+    # symmetry every state is totally symmetric (irrep A of C1); with symmetry and no irrep
+    # reported by the solver the root is not claimed to be resolved.
+    if symmetry is None and (not getattr(mol, 'symmetry', False) or str(getattr(mol, 'groupname', 'C1')) == 'C1'):
+        symmetry = 'A'
+        irrep_id = 1
+    root_resolved = symmetry is not None
+
     # Converged means every flag the objects report says so: the macro iterations of the
     # calculation (CASSCF orbital optimization, KRGASSCF) and the CI solver of this root.
     def _flag(owner):
@@ -1813,7 +1821,7 @@ def _root_metadata(
         'method': type(calculation if calculation is not None else solver).__name__,
         'native_root': int(root_index),
         'native_root_index_base': 0,
-        'native_root_resolved': True,
+        'native_root_resolved': root_resolved,
         'has_native_root': True,
         'symmetry': symmetry,
         'spin_sector': spin_sector,
@@ -2141,11 +2149,19 @@ def _build_scalar_rdm_archive(
             raise ValueError('PySCF WFX payload cannot link multiple selected states')
         if selected_states:
             selected_id = int(selected_states[0].get('state_id', int(selected_states[0]['state_idx']) - 1))
-            links.append({
-                'state_id': selected_id, 'record_id': -1, 'rank': 1,
-                'density_kind': 'PRIMARY_ORBITALS', 'wfx_ordinal': 1,
-                'storage': 'PRIMARY_ORBITALS',
-            })
+            # The selected state's one-particle density comes from exactly one source: the primary
+            # orbitals, or its rank-1 RDM block. A state with a rank-1 block gets no primary link
+            # (AIM refuses a selected state that has both).
+            has_rank1_block = any(
+                int(link['state_id']) == selected_id and int(link['rank']) == 1 and
+                str(link['storage']) == 'RDM_BLOCK' for link in links
+            )
+            if not has_rank1_block:
+                links.append({
+                    'state_id': selected_id, 'record_id': -1, 'rank': 1,
+                    'density_kind': 'PRIMARY_ORBITALS', 'wfx_ordinal': 1,
+                    'storage': 'PRIMARY_ORBITALS',
+                })
 
     if not states and not tensors:
         return {}
