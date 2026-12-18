@@ -48,6 +48,10 @@ def kernel(mf, conv_tol=1e-9, conv_tol_grad=None,
     if conv_tol_grad is None:
         conv_tol_grad = numpy.sqrt(conv_tol)
         logger.info(mf, 'Set gradient conv threshold to %g', conv_tol_grad)
+    # The speed of light is read from lib.param at every integral evaluation, so a
+    # calculation inside lib.light_speed() differs from its later export. Keep
+    # the value the Hamiltonian of this SCF is built with.
+    mf._pga_c_light = float(lib.param.LIGHT_SPEED)
     if dm0 is None:
         dm = mf.get_init_guess(mf.mol, mf.init_guess)
     else:

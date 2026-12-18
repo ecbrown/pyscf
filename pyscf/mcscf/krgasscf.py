@@ -1069,11 +1069,10 @@ class KRGASSCF(lib.StreamObject):
         if hasattr(self._scf, '_pga_hamiltonian'):
             return str(self._scf._pga_hamiltonian)
         if self.basis_kind == '4c':
-            if getattr(self._scf, 'with_breit', False):
-                return '4C-DCB'
-            if getattr(self._scf, 'with_gaunt', False):
-                return '4C-DCG'
-            return '4C-DC'
+            # 4C-DC, 4C-DCG and 4C-DCB name the operator with (SS|SS); an SCF without it gets the
+            # suffix -NOSSSS (the CI integrals of this class follow the same Coulomb level)
+            from pyscf.tools import aim_operator
+            return aim_operator.dhf_hamiltonian_label(self._scf, ks_suffix=False)
         if getattr(self._scf, 'with_x2c', None) is not None:
             return '2C-X2C'
         return '2C-GHF'
