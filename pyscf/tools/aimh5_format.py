@@ -2304,6 +2304,8 @@ def write_aimh5(
     if is_krga:
         mol = obj.mol
         atomic_Z, edf = _resolve_nuclear_and_edf(mol, restore_ecp_edf, edf_primitives)
+        nroots = len(obj.ci) if isinstance(obj.ci, (list, tuple)) else 1
+        selected_root = _selected_root_index(state, nroots)
         if state is None:
             if getattr(obj, '_last_state_data', None) is not None:
                 g1_sp = obj._last_state_data['g1_sa']
@@ -2314,8 +2316,8 @@ def write_aimh5(
                 g2_sp = sum(w * p[1] for w, p in zip(obj.weights, pairs))
             e_tot = float(obj.e_tot)
         else:
-            g1_sp, g2_sp = obj.fcisolver.make_rdm12(obj.ci[int(state)])
-            e_tot = float(obj.e_states[int(state)])
+            g1_sp, g2_sp = obj.fcisolver.make_rdm12(obj.ci[selected_root])
+            e_tot = float(obj.e_states[selected_root])
 
         unf = wfx_format.unfold_spinors_to_quaternion_primitives(
             mol, obj._scf, obj.mo_coeff, c_light=obj.c_light
@@ -2331,14 +2333,61 @@ def write_aimh5(
         D_full_sp = np.zeros((obj.n_spinors, obj.n_spinors), dtype=np.complex128)
         D_full_sp[:n_occ_sp, :n_occ_sp] = D_occ_sp
 
-        C_NO, occ_no, scalar_rdms = wfx_format._build_scalar_natural_orbitals_from_spinors(
+        C_NO, occ_no, _ = wfx_format._build_scalar_natural_orbitals_from_spinors(
             mol, unf['ua_L'], unf['ub_L'], [D_full_sp]
         )
-        D_scalar = scalar_rdms[0]
         prim_c, prim_t, prim_e, ext_mo_prim = wfx_format.unfold_mo_to_raw_primitives(mol, C_NO)
         occ_idx = np.where(np.abs(occ_no) > 1e-14)[0]
         if occ_idx.size == 0:
             occ_idx = np.arange(C_NO.shape[1])
+
+        state_indices = list(range(nroots))
+        raw_weights, normalized_weights = _validated_ensemble_weights(
+            getattr(obj, 'weights', np.ones(nroots)), nroots
+        )
+        state_rdms = []
+        state_ensemble = []
+        for out_idx, root_idx in enumerate(state_indices):
+            if root_idx == selected_root and selected_root is not None:
+                g1_root = g1_sp
+            else:
+                g1_root, _ = obj.fcisolver.make_rdm12(obj.ci[root_idx])
+            D_occ_root = np.zeros((n_occ_sp, n_occ_sp), dtype=np.complex128)
+            if obj.ncore_pairs > 0:
+                nc2 = 2 * int(obj.ncore_pairs)
+                D_occ_root[:nc2, :nc2] = np.eye(nc2, dtype=np.complex128)
+            if obj.nact_pairs > 0:
+                nc2 = 2 * int(obj.ncore_pairs)
+                D_occ_root[nc2:, nc2:] = g1_root
+            D_full_root = np.zeros((obj.n_spinors, obj.n_spinors), dtype=np.complex128)
+            D_full_root[:n_occ_sp, :n_occ_sp] = D_occ_root
+            _, _, root_scalar_rdms = wfx_format._build_scalar_natural_orbitals_from_spinors(
+                mol, unf['ua_L'], unf['ub_L'], [D_full_root]
+            )
+            local_idx = out_idx + 1
+            state_rdms.append({
+                'state_idx': local_idx, 'kind': 'CI_UNRELAXED', 'rdm': root_scalar_rdms[0],
+            })
+            state_meta = _root_metadata(
+                mol, obj, root_idx, state_index=local_idx,
+                weight=float(raw_weights[root_idx]),
+                energy=float(obj.e_states[root_idx]),
+                default_mult=max(1, abs(int(mol.spin)) + 1),
+            )
+            state_meta['selected'] = selected_root is not None and root_idx == selected_root
+            s2_values = getattr(obj, 'state_kramers_s2', None)
+            if s2_values is not None:
+                try:
+                    s2 = max(0.0, float(s2_values[root_idx]))
+                    s_eff = max(0.0, 0.5 * (-1.0 + math.sqrt(1.0 + 4.0 * s2)))
+                    state_meta['mult'] = max(1, int(round(2.0 * s_eff + 1.0)))
+                except (IndexError, TypeError, ValueError):
+                    pass
+            if state_meta['label'] == f'Root_{root_idx + 1}':
+                state_meta['label'] = f'{obj.kramers_mode}_Root_{root_idx + 1}'
+            else:
+                state_meta['label'] = f'{obj.kramers_mode}_{state_meta["label"]}'
+            state_ensemble.append(state_meta)
 
         model_str = f'{obj.hamiltonian_label}-{obj.__class__.__name__}'
         title_str = title or f'PySCF {model_str}'
@@ -2347,7 +2396,8 @@ def write_aimh5(
             prim_c, prim_t, prim_e,
             ext_mo_prim[:, occ_idx], occ_no[occ_idx], np.zeros(len(occ_idx)), ['Alpha and Beta'] * len(occ_idx),
             ext_mo_prim=ext_mo_prim,
-            state_rdms=[{'state_idx': 1, 'kind': 'CI_UNRELAXED', 'rdm': D_scalar}],
+            state_ensemble=state_ensemble,
+            state_rdms=state_rdms,
             active_2rdms=None,
             energy_tot=e_tot,
             model_str=model_str,
@@ -2370,6 +2420,8 @@ def write_aimh5(
         ncas = int(obj.ncas)
 
         is_sa = isinstance(obj.ci, (list, tuple)) and hasattr(obj, 'weights')
+        nroots = len(obj.ci) if isinstance(obj.ci, (list, tuple)) else 1
+        selected_root = _selected_root_index(state, nroots)
         if is_sa:
             if hasattr(obj.fcisolver, 'states_make_rdm12'):
                 dm1_list, dm2_list = obj.fcisolver.states_make_rdm12(obj.ci, ncas, obj.nelecas)
@@ -2377,20 +2429,34 @@ def write_aimh5(
                 pairs = [obj.fcisolver.make_rdm12(c, ncas, obj.nelecas) for c in obj.ci]
                 dm1_list = [p[0] for p in pairs]
                 dm2_list = [p[1] for p in pairs]
-            if state is None:
-                weights = np.asarray(obj.weights, dtype=np.float64)
-                weights = weights / np.sum(weights)
-                rdm1_act = np.einsum('k,kpq->pq', weights, dm1_list)
-                rdm2_act = np.einsum('k,kpqrs->pqrs', weights, dm2_list)
-                e_tot = float(np.dot(weights, obj.e_states)) if hasattr(obj, 'e_states') else float(obj.e_tot)
+            raw_weights, normalized_weights = _validated_ensemble_weights(obj.weights, len(dm1_list))
+            root_indices = list(range(len(dm1_list)))
+            if selected_root is None:
+                rdm1_act = np.einsum('k,kpq->pq', normalized_weights, dm1_list)
+                rdm2_act = np.einsum('k,kpqrs->pqrs', normalized_weights, dm2_list)
+                e_tot = float(np.dot(normalized_weights, obj.e_states)) if hasattr(obj, 'e_states') else float(obj.e_tot)
             else:
-                rdm1_act = np.asarray(dm1_list[int(state)], dtype=np.float64)
-                rdm2_act = np.asarray(dm2_list[int(state)], dtype=np.float64)
-                e_tot = float(obj.e_states[int(state)]) if hasattr(obj, 'e_states') else float(obj.e_tot)
+                rdm1_act = np.asarray(dm1_list[selected_root], dtype=np.float64)
+                rdm2_act = np.asarray(dm2_list[selected_root], dtype=np.float64)
+                e_tot = float(obj.e_states[selected_root]) if hasattr(obj, 'e_states') else float(obj.e_tot)
         else:
-            ci_use = obj.ci[int(state)] if (state is not None and isinstance(obj.ci, (list, tuple))) else obj.ci
-            rdm1_act, rdm2_act = obj.fcisolver.make_rdm12(ci_use, ncas, obj.nelecas)
-            e_tot = float(obj.e_tot)
+            if isinstance(obj.ci, (list, tuple)):
+                root_indices = list(range(nroots))
+                density_root = 0 if selected_root is None else selected_root
+                rdm1_act, rdm2_act = obj.fcisolver.make_rdm12(
+                    obj.ci[density_root], ncas, obj.nelecas
+                )
+                raw_weights = None
+            else:
+                root_indices = [0]
+                rdm1_act, rdm2_act = obj.fcisolver.make_rdm12(obj.ci, ncas, obj.nelecas)
+                raw_weights = None
+            e_states = np.asarray(getattr(obj, 'e_states', []))
+            density_root = 0 if selected_root is None else selected_root
+            if e_states.ndim > 0 and e_states.size > density_root:
+                e_tot = float(e_states[density_root])
+            else:
+                e_tot = float(obj.e_tot)
 
         rdm1_act = 0.5 * (np.asarray(rdm1_act, dtype=np.float64) + np.asarray(rdm1_act, dtype=np.float64).T)
         rdm2_act = np.asarray(rdm2_act, dtype=np.float64)
@@ -2411,24 +2477,48 @@ def write_aimh5(
         prim_c, prim_t, prim_e, ext_mo_prim = wfx_format.unfold_mo_to_raw_primitives(mol, mo_coeff)
         _, _, _, nat_prim = wfx_format.unfold_mo_to_raw_primitives(mol, nat_mo[:, occ_idx])
 
-        state_ensemble = None
-        if is_sa and hasattr(obj, 'e_states'):
-            state_ensemble = [
-                {
-                    'state_idx': k + 1,
-                    'mult': int(mol.spin) + 1,
-                    'irrep_id': 1,
-                    'weight': float(obj.weights[k]),
-                    'energy': float(obj.e_states[k]),
-                    'label': f'Root_{k + 1}',
-                }
-                for k in range(len(obj.e_states))
-            ]
+        root_state_rdms = []
+        root_active_2rdms = []
+        state_ensemble = []
+        for out_idx, root_idx in enumerate(root_indices):
+            if is_sa:
+                rdm1_root = np.asarray(dm1_list[root_idx], dtype=np.float64)
+                rdm2_root = np.asarray(dm2_list[root_idx], dtype=np.float64)
+                energy_root = float(obj.e_states[root_idx]) if hasattr(obj, 'e_states') else float(e_tot)
+                mix_weight = None
+            else:
+                rdm1_root = np.asarray(rdm1_act, dtype=np.float64)
+                rdm2_root = np.asarray(rdm2_act, dtype=np.float64)
+                e_states = np.asarray(getattr(obj, 'e_states', []))
+                energy_root = (
+                    float(e_states[root_idx])
+                    if e_states.ndim > 0 and e_states.size > root_idx
+                    else float(getattr(obj, 'e_tot', e_tot))
+                )
+                mix_weight = 1.0
+            rdm1_root = 0.5 * (rdm1_root + rdm1_root.T)
+            D_root = np.zeros((nmo, nmo), dtype=np.float64)
+            if ncore > 0:
+                D_root[:ncore, :ncore] = 2.0 * np.eye(ncore)
+            if ncas > 0:
+                D_root[ncore:ncore + ncas, ncore:ncore + ncas] = rdm1_root
+            local_idx = out_idx + 1
+            root_state_rdms.append({
+                'state_idx': local_idx, 'kind': 'CI_UNRELAXED', 'rdm': D_root,
+            })
+            root_active_2rdms.append({'state_idx': local_idx, 'rdm2': rdm2_root})
+            state_meta = _root_metadata(
+                mol, obj.fcisolver, root_idx, state_index=local_idx,
+                weight=mix_weight, energy=energy_root,
+                default_mult=max(1, abs(int(mol.spin)) + 1),
+            )
+            state_meta['selected'] = selected_root is not None and root_idx == selected_root
+            state_ensemble.append(state_meta)
 
         model_str = f'SA-CASSCF({ncas}o)' if is_sa else f'{obj.__class__.__name__}({ncas}o)'
         title_str = title or f'PySCF {model_str}'
         active_2rdms = (
-            {'act_idx': list(range(ncore + 1, ncore + ncas + 1)), 'states': [{'state_idx': 1, 'rdm2': rdm2_act}]}
+            {'act_idx': list(range(ncore + 1, ncore + ncas + 1)), 'states': root_active_2rdms}
             if ncas > 0 else None
         )
         return _write_scalar_payload_aimh5(
@@ -2437,7 +2527,7 @@ def write_aimh5(
             nat_prim, nat_occ[occ_idx], np.zeros(len(occ_idx)), ['Alpha and Beta'] * len(occ_idx),
             ext_mo_prim=ext_mo_prim,
             state_ensemble=state_ensemble,
-            state_rdms=[{'state_idx': 1, 'kind': 'CI_UNRELAXED', 'rdm': D_mo}],
+            state_rdms=root_state_rdms,
             active_2rdms=active_2rdms,
             energy_tot=e_tot,
             model_str=model_str,
@@ -2455,17 +2545,30 @@ def write_aimh5(
         e_raw = getattr(obj, 'e_tot', getattr(obj, 'eci', 0.0))
         ci_all = obj.ci
         if isinstance(ci_all, (list, tuple)):
-            if state is None:
-                n_r = len(ci_all)
-                w = np.ones(n_r, dtype=np.float64) / float(n_r)
-                pairs = [obj.make_rdm12(c, nmo, mol.nelec) for c in ci_all]
-                rdm1_act = sum(wk * p[0] for wk, p in zip(w, pairs))
-                rdm2_act = sum(wk * p[1] for wk, p in zip(w, pairs))
-                e_tot = float(np.mean(e_raw))
+            selected_root = _selected_root_index(state, len(ci_all))
+            n_r = len(ci_all)
+            root_indices = list(range(n_r))
+            root_weights = getattr(obj, 'weights', None)
+            e_values = np.asarray(e_raw)
+            if root_weights is not None:
+                raw_weights, normalized_weights = _validated_ensemble_weights(root_weights, n_r)
             else:
-                rdm1_act, rdm2_act = obj.make_rdm12(ci_all[int(state)], nmo, mol.nelec)
-                e_tot = float(e_raw[int(state)]) if np.ndim(e_raw) > 0 else float(e_raw)
+                raw_weights = None
+                normalized_weights = None
+            if selected_root is None and normalized_weights is not None:
+                pairs = [obj.make_rdm12(c, nmo, mol.nelec) for c in ci_all]
+                rdm1_act = sum(wk * p[0] for wk, p in zip(normalized_weights, pairs))
+                rdm2_act = sum(wk * p[1] for wk, p in zip(normalized_weights, pairs))
+                e_tot = float(np.dot(normalized_weights, e_values)) if e_values.ndim > 0 else float(e_values)
+            else:
+                density_root = 0 if selected_root is None else selected_root
+                rdm1_act, rdm2_act = obj.make_rdm12(ci_all[density_root], nmo, mol.nelec)
+                e_tot = float(e_values[density_root]) if e_values.ndim > 0 else float(e_values)
         else:
+            _selected_root_index(state, 1)
+            root_indices = [0]
+            selected_root = 0 if state is not None else None
+            raw_weights = None
             rdm1_act, rdm2_act = obj.make_rdm12(ci_all, nmo, mol.nelec)
             e_tot = float(e_raw)
 
@@ -2481,13 +2584,38 @@ def write_aimh5(
 
         prim_c, prim_t, prim_e, ext_mo_prim = wfx_format.unfold_mo_to_raw_primitives(mol, mo_coeff)
         _, _, _, nat_prim = wfx_format.unfold_mo_to_raw_primitives(mol, nat_mo[:, occ_idx])
+        root_state_rdms = []
+        root_active_2rdms = []
+        state_ensemble = []
+        e_values = np.asarray(e_raw)
+        for out_idx, root_idx in enumerate(root_indices):
+            if isinstance(ci_all, (list, tuple)):
+                rdm1_root, rdm2_root = obj.make_rdm12(ci_all[root_idx], nmo, mol.nelec)
+            else:
+                rdm1_root, rdm2_root = rdm1_act, rdm2_act
+            local_idx = out_idx + 1
+            root_state_rdms.append({
+                'state_idx': local_idx, 'kind': 'CI_UNRELAXED',
+                'rdm': 0.5 * (np.asarray(rdm1_root, dtype=np.float64) + np.asarray(rdm1_root, dtype=np.float64).T),
+            })
+            root_active_2rdms.append({'state_idx': local_idx, 'rdm2': np.asarray(rdm2_root, dtype=np.float64)})
+            energy_root = float(e_values[root_idx]) if e_values.ndim > 0 else float(e_values)
+            mix_weight = float(raw_weights[root_idx]) if raw_weights is not None else None
+            state_meta = _root_metadata(
+                mol, obj, root_idx, state_index=local_idx,
+                weight=mix_weight, energy=energy_root,
+                default_mult=max(1, abs(int(mol.spin)) + 1),
+            )
+            state_meta['selected'] = selected_root is not None and root_idx == selected_root
+            state_ensemble.append(state_meta)
         return _write_scalar_payload_aimh5(
             h5_p, mid, mol, atomic_Z, edf,
             prim_c, prim_t, prim_e,
             nat_prim, nat_occ[occ_idx], np.zeros(len(occ_idx)), ['Alpha and Beta'] * len(occ_idx),
             ext_mo_prim=ext_mo_prim,
-            state_rdms=[{'state_idx': 1, 'kind': 'CI_UNRELAXED', 'rdm': rdm1_act}],
-            active_2rdms={'act_idx': list(range(1, nmo + 1)), 'states': [{'state_idx': 1, 'rdm2': rdm2_act}]},
+            state_ensemble=state_ensemble,
+            state_rdms=root_state_rdms,
+            active_2rdms={'act_idx': list(range(1, nmo + 1)), 'states': root_active_2rdms},
             energy_tot=e_tot,
             model_str='FCI',
             title_str=title or 'PySCF FCI',
@@ -2703,15 +2831,13 @@ def _write_scalar_payload_aimh5(
         _write_scalar_orbitals(groups['orbitals'], core_prim, core_occ, core_ene, core_spins, ext_mo_prim=ext_mo_prim)
 
         g_rdm = groups['rdm']
-        if state_ensemble:
-            gens = g_rdm.create_group('state_ensemble')
-            gens.create_dataset('state_count', data=np.int32(len(state_ensemble)))
-            gens.create_dataset('state_index', data=np.asarray([int(s['state_idx']) - 1 for s in state_ensemble], dtype=np.int32))
-            gens.create_dataset('multiplicity', data=np.asarray([int(s['mult']) for s in state_ensemble], dtype=np.int32))
-            gens.create_dataset('irrep', data=np.asarray([int(s.get('irrep_id', 1)) for s in state_ensemble], dtype=np.int32))
-            gens.create_dataset('weight', data=np.asarray([float(s['weight']) for s in state_ensemble], dtype=np.float64))
-            gens.create_dataset('energy_hartree', data=np.asarray([float(s['energy']) for s in state_ensemble], dtype=np.float64))
-            _put_str_array(gens, 'label', [str(s['label']) for s in state_ensemble], min_len=64)
+        _write_state_ensemble(g_rdm, state_ensemble)
+        generic_rdm = _build_scalar_rdm_archive(
+            ext_mo_prim, state_ensemble, state_rdms, active_2rdms,
+            int(mol.nelectron), model_str, is_spinor=is_spinor,
+            include_primary_link=True,
+        )
+        _write_generic_rdm_archive_h5(g_rdm, generic_rdm)
 
         if state_rdms:
             dim1 = int(state_rdms[0]['rdm'].shape[0])
@@ -2766,20 +2892,17 @@ def _write_4c_object_to_aimh5(
         ham_label = obj.hamiltonian_label
         kmode = obj.kramers_mode
         model_str = f'{ham_label}-{obj.__class__.__name__}'
-        if state is None and obj.nroots == 1:
-            state_indices = [0]
-        elif state is not None:
-            state_indices = [int(state)]
-        else:
-            state_indices = list(range(obj.nroots))
-        e_tot = float(obj.e_states[state_indices[0]]) if len(state_indices) == 1 else float(obj.e_tot)
+        selected_root = _selected_root_index(state, len(obj.ci))
+        state_indices = list(range(len(obj.ci)))
+        e_tot = float(obj.e_states[selected_root]) if selected_root is not None else float(obj.e_tot)
 
         k1_blocks = []
         k2_blocks = []
+        state_ensemble = []
         act_start = 2 * int(obj.ncore_pairs)
         act_end = act_start + 2 * int(obj.nact_pairs)
         act_map_0 = list(range(act_start, act_end))
-        for out_idx, r_idx in enumerate(state_indices):
+        for r_idx in state_indices:
             g1, g2 = obj.fcisolver.make_rdm12(obj.ci[r_idx])
             D_full = np.zeros((n_sp, n_sp), dtype=np.complex128)
             if act_start > 0:
@@ -2787,10 +2910,35 @@ def _write_4c_object_to_aimh5(
             if obj.nact_pairs > 0:
                 D_full[act_start:act_end, act_start:act_end] = g1
             D_full = 0.5 * (D_full + D_full.conj().T)
-            k1_blocks.append({'state_idx_0': out_idx, 'kind': 'CI_UNRELAXED', 'rdm': D_full})
-            if obj.nact_pairs > 0 and obj.nelecas >= 2:
-                k2_blocks.append({'state_idx_0': out_idx, 'kind': 'CI_UNRELAXED', 'rdm2': g2})
-        sp_occ = np.real(np.diag(k1_blocks[0]['rdm'])).copy()
+            k1_blocks.append({'state_idx_0': r_idx, 'kind': 'CI_UNRELAXED', 'rdm': D_full})
+            if obj.nact_pairs > 0:
+                k2_blocks.append({'state_idx_0': r_idx, 'kind': 'CI_UNRELAXED', 'rdm2': g2})
+            state_meta = _root_metadata(
+                mol, obj, r_idx, state_index=r_idx + 1,
+                weight=float(obj.weights[r_idx]),
+                energy=float(obj.e_states[r_idx]), default_mult=max(1, abs(int(mol.spin)) + 1),
+            )
+            state_meta['selected'] = selected_root is not None and r_idx == selected_root
+            s2_values = getattr(obj, 'state_kramers_s2', None)
+            if s2_values is not None:
+                try:
+                    s2 = max(0.0, float(s2_values[r_idx]))
+                    s_eff = max(0.0, 0.5 * (-1.0 + math.sqrt(1.0 + 4.0 * s2)))
+                    state_meta['mult'] = max(1, int(round(2.0 * s_eff + 1.0)))
+                except (IndexError, TypeError, ValueError):
+                    pass
+            if state_meta['label'] == f'Root_{r_idx + 1}':
+                state_meta['label'] = f'{obj.kramers_mode}_Root_{r_idx + 1}'
+            else:
+                state_meta['label'] = f'{obj.kramers_mode}_{state_meta["label"]}'
+            state_ensemble.append(state_meta)
+        if selected_root is None:
+            sp_occ = sum(
+                normalized_weights[r_idx] * np.real(np.diag(block['rdm']))
+                for r_idx, block in enumerate(k1_blocks)
+            )
+        else:
+            sp_occ = np.real(np.diag(k1_blocks[selected_root]['rdm'])).copy()
         title_str = title or f'PySCF {model_str}'
     else:
         mf = obj
@@ -2813,6 +2961,31 @@ def _write_4c_object_to_aimh5(
         k1_blocks = [{'state_idx_0': 0, 'kind': 'DHF', 'rdm': D_dhf}]
         k2_blocks = []
         act_map_0 = []
+        state_ensemble = []
+        conv = getattr(mf, 'converged', None)
+        conv = bool(conv) if conv is not None else False
+        state_ensemble.append({
+            'state_idx': 1,
+            'state_id': 0,
+            'producer': 'PySCF',
+            'method': 'DHF',
+            'has_native_root': False,
+            'has_ensemble_id': False,
+            'has_ensemble_member': True,
+            'ensemble_member': False,
+            'has_multiplicity': True,
+            'mult': max(1, abs(int(mol.spin)) + 1),
+            'has_spin_projection': False,
+            'has_energy': True,
+            'energy': e_tot,
+            'has_ensemble_weight': False,
+            'weight': 0.0,
+            'label': 'DHF state',
+            'solved': True,
+            'converged': conv,
+            'selected': False,
+            'data_status': None if conv else 'PySCF did not report DHF convergence',
+        })
         title_str = title or f'PySCF {model_str}'
 
     unf = wfx_format.unfold_spinors_to_quaternion_primitives(mol, mf, spinor_coeff, c_light=c_light)
@@ -2846,6 +3019,8 @@ def _write_4c_object_to_aimh5(
         g_sys.create_dataset('is_spinor', data=np.int32(1))
         g_sys.create_dataset('is_spin_free', data=np.int32(0))
         g_sys.create_dataset('c_au', data=np.float64(c_light))
+        full_pair_density = bool(k2_blocks) and len(act_map_0) == n_sp
+        g_sys.create_dataset('pair_density_unavailable', data=np.int32(0 if full_pair_density else 1))
         _put_str_scalar(g_sys, 'relativistic_hamiltonian', ham_label)
         _put_str_scalar(g_sys, 'kramers_symmetry_mode', kmode)
         _put_str_scalar(g_sys, 'pga_extended_wfx_version', f'{wfx_format.PGA_WFX_VERSION}  {wfx_format.PGA_WFX_GENERATOR}')
@@ -2883,6 +3058,24 @@ def _write_4c_object_to_aimh5(
             gsp.create_dataset('small_alpha_beta_re_im', data=np.ascontiguousarray(np.transpose(qS, (1, 0, 2)), dtype=np.float64))
 
         g_rdm = groups['rdm']
+        _write_state_ensemble(g_rdm, state_ensemble)
+        generic_k1 = [
+            {'state_idx': int(block['state_idx_0']) + 1, 'kind': block['kind'], 'rdm': block['rdm']}
+            for block in k1_blocks
+        ]
+        generic_k2 = {
+            'act_idx': [int(index) + 1 for index in act_map_0],
+            'states': [
+                {'state_idx': int(block['state_idx_0']) + 1, 'rdm2': block['rdm2']}
+                for block in k2_blocks
+            ],
+        }
+        generic_rdm = _build_scalar_rdm_archive(
+            spinor_coeff, state_ensemble, generic_k1, generic_k2,
+            int(mol.nelectron), model_str, bind_wfx_orbitals=False,
+            include_primary_link=True,
+        )
+        _write_generic_rdm_archive_h5(g_rdm, generic_rdm)
         gk1 = g_rdm.create_group('kramers_1rdm')
         gk1.create_dataset('block_count', data=np.int32(len(k1_blocks)))
         gk1.create_dataset('state_index', data=np.asarray([b['state_idx_0'] for b in k1_blocks], dtype=np.int32))

@@ -395,8 +395,8 @@ def verify_wfx_orthonormality(data_or_filename, atol=1e-12, raise_on_error=True)
     r'''Verify analytically over ``chi_k^raw(r)`` that ``<phi_p | phi_q> == delta_{pq}``
     to ``< atol`` for both extended MOs and core occupied MOs (when spin-restricted).
     '''
-    if isinstance(data_or_filename, str):
-        data = read_wfx(data_or_filename)
+    if isinstance(data_or_filename, (str, os.PathLike)):
+        data = read_wfx(os.fspath(data_or_filename))
     else:
         data = data_or_filename
 
@@ -3900,8 +3900,8 @@ def verify_wfx_spinor_orthonormality(data_or_filename, atol=1e-12, raise_on_erro
     primitives that the relativistic spinors satisfy
     :math:`\langle \psi_P | \psi_Q \rangle_{L+S} = \delta_{PQ}` to ``< atol``.
     '''
-    if isinstance(data_or_filename, str):
-        data = read_wfx(data_or_filename)
+    if isinstance(data_or_filename, (str, os.PathLike)):
+        data = read_wfx(os.fspath(data_or_filename))
     else:
         data = data_or_filename
 
@@ -3982,11 +3982,32 @@ def export_krgasscf_wfx(
         mult_i = int(round(2.0 * s_eff + 1.0))
         state_ensemble.append({
             'state_idx': i + 1,
+            'state_id': i,
+            'producer': 'PySCF',
+            'method': f'{mc.hamiltonian_label}-{mc.__class__.__name__}',
+            'native_root': i,
+            'native_root_index_base': 0,
+            'native_root_resolved': True,
+            'has_native_root': True,
+            'symmetry': None,
+            'spin_sector': str(mc.kramers_mode),
             'mult': max(1, mult_i),
+            'has_multiplicity': True,
             'irrep_id': 1,
             'weight': float(mc.weights[i]),
+            'has_ensemble_weight': True,
+            'ensemble_id': 0,
+            'has_ensemble_id': True,
+            'ensemble_label': 'PySCF state average',
+            'has_ensemble_member': True,
+            'ensemble_member': True,
             'energy': float(mc.e_states[i]),
+            'has_energy': True,
             'label': f'{mc.kramers_mode}_Root_{i + 1}',
+            'solved': True,
+            'converged': bool(getattr(mc, 'converged', False)),
+            'selected': i == 0,
+            'data_status': None if bool(getattr(mc, 'converged', False)) else 'PySCF reports nonconvergence',
         })
         scalar_state_rdms.append({
             'state_idx': i + 1,
@@ -4045,7 +4066,7 @@ def export_krgasscf_wfx(
     max_no_err = float(np.max(np.abs(ext_no_prim.T @ S_L @ ext_no_prim - np.eye(C_NO.shape[1]))))
 
     spinor_active_2rdms = None
-    if getattr(mc, 'nact_pairs', 0) > 0 and getattr(mc, 'nelecas', 0) >= 2 and getattr(mc, 'fcisolver', None) is not None:
+    if getattr(mc, 'nact_pairs', 0) > 0 and getattr(mc, 'fcisolver', None) is not None:
         cis_ref = props.get('ci_electric_aligned', getattr(mc, 'ci', None))
         if cis_ref is not None:
             act_start = 2 * int(mc.ncore_pairs)
@@ -4097,6 +4118,72 @@ def export_krgasscf_wfx(
             'Max_Scalar_NO_Orthonormality_Error': max_no_err,
         },
     }
+    full_pair_density = (
+        spinor_active_2rdms is not None
+        and len(spinor_active_2rdms['active_spinors']) == int(mc.n_spinors)
+    )
+
+    from pyscf.tools import aimh5_format
+    generic_rdm_blocks = [
+        {'state_idx': int(block['state_idx']), 'kind': block['kind'], 'rdm': block['rdm']}
+        for block in spinor_state_rdms
+    ]
+    generic_active_2rdms = None
+    if spinor_active_2rdms is not None:
+        generic_active_2rdms = {
+            'act_idx': list(spinor_active_2rdms['active_spinors']),
+            'states': [
+                {'state_idx': int(block['state_idx']), 'rdm2': block['rdm2']}
+                for block in spinor_active_2rdms['states']
+            ],
+        }
+    generic_archive = aimh5_format._build_scalar_rdm_archive(
+        mc.mo_coeff, state_ensemble, generic_rdm_blocks, generic_active_2rdms,
+        int(mol.nelectron), f'{mc.hamiltonian_label}-{mc.__class__.__name__}',
+        bind_wfx_orbitals=False,
+        include_primary_link=True,
+    )
+    if generic_archive:
+        for ordinal, block in enumerate(props.get('transition_spinor_rdms') or (), start=1):
+            bra_id = int(block['bra']) - 1
+            ket_id = int(block['ket']) - 1
+            matrix = np.asarray(block['tdm'], dtype=np.complex128)
+            if matrix.shape != (int(mc.n_spinors), int(mc.n_spinors)):
+                raise ValueError('PySCF transition spinor 1-RDM extent does not match the spinor basis')
+            trace_value = complex(np.trace(matrix))
+            record_id = len(generic_archive['tensors'])
+            generic_archive['tensors'].append({
+                'record_id': record_id,
+                'bra_state_id': bra_id,
+                'ket_state_id': ket_id,
+                'rank': 1,
+                'dimensions': [int(mc.n_spinors), int(mc.n_spinors)],
+                'species_by_axis': ['electron', 'electron'],
+                'basis_by_axis': ['pyscf_extended_mo_basis', 'pyscf_extended_mo_basis'],
+                'spin_component_by_axis': [None, None],
+                'density_kind': 'TRANSITION',
+                'normalization': 'transition_matrix_element',
+                'basis_scope': 'full_basis',
+                'representation': 'complex',
+                'index_convention': 'aim.rdm.normal_ordered.v1',
+                'source_index_convention': None,
+                'source_axis_permutation': None,
+                'metric_convention': 'orthonormal_delta',
+                'label': f'PySCF transition 1-RDM {block["bra"]}<-{block["ket"]}',
+                'has_trace': True,
+                'trace': [trace_value.real, trace_value.imag],
+                'has_expected_trace': False,
+                'expected_trace': [0.0, 0.0],
+                'trace_tolerance': 1.0e-10,
+                'trace_verified': False,
+                'real_values': np.ascontiguousarray(np.real(matrix)).ravel(),
+                'imag_values': np.ascontiguousarray(np.imag(matrix)).ravel(),
+            })
+            generic_archive['links'].append({
+                'state_id': bra_id, 'record_id': record_id, 'rank': 1,
+                'density_kind': 'TRANSITION', 'wfx_ordinal': ordinal,
+                'storage': 'RDM_BLOCK',
+            })
 
     if title is None:
         title = (
@@ -4123,6 +4210,8 @@ def export_krgasscf_wfx(
             core_mo_coeff=C_NO,
             core_mo_occ=occ_no,
             relativistic_spinor=rel_payload,
+            pair_density_unavailable=not full_pair_density,
+            rdm_archive=generic_archive,
         )
         atol_wfx = max(1e-13, 2e-14 * int(C_NO.shape[0]))
         ortho_scalar = verify_wfx_orthonormality(filename, atol=atol_wfx, raise_on_error=True)
