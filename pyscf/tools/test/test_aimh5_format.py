@@ -95,15 +95,31 @@ class KnownValues(unittest.TestCase):
                 self.assertEqual(int(hf['system/is_four_component'][()]), 0)
                 self.assertEqual(int(hf['system/pair_density_unavailable'][()]), 0)
                 self.assertIn('state_ensemble', hf['rdm'])
+                self.assertEqual(int(hf['rdm/state_ensemble/state_count'][()]), 2)
+                np.testing.assert_allclose(hf['rdm/state_ensemble/weight'][:], [0.5, 0.5], atol=0.0)
+                np.testing.assert_array_equal(hf['rdm/state_ensemble/selected'][:], [0, 1])
                 self.assertIn('state_specific_1rdm', hf['rdm'])
+                self.assertEqual(int(hf['rdm/state_specific_1rdm/block_count'][()]), 2)
                 self.assertIn('active_2rdm', hf['rdm'])
                 self.assertEqual(int(hf['rdm/active_2rdm/n_active'][()]), 2)
+                self.assertEqual(int(hf['rdm/active_2rdm/block_count'][()]), 2)
+                self.assertIn('state_catalog', hf['rdm'])
+                self.assertEqual(int(hf['rdm/state_catalog'].attrs['record_count']), 2)
+                self.assertEqual(int(hf['rdm/tensors'].attrs['record_count']), 4)
+                gamma2 = hf['rdm/tensors/record_00000000000000000002']
+                self.assertAlmostEqual(float(gamma2['trace_real'][()]), 2.0, places=10)
+                self.assertAlmostEqual(float(gamma2['expected_trace_real'][()]), 2.0, places=10)
+                self.assertEqual(int(gamma2['trace_verified'][()]), 1)
                 kind = hf['rdm/state_specific_1rdm/kind'][0].decode().rstrip('\x00 ')
                 self.assertEqual(kind, 'CI_UNRELAXED')
 
             aimh5_format.aimh5_to_wfx(h5_path, wfx_path)
             parsed = wfx_format.read_wfx(wfx_path)
-            self.assertEqual(len(parsed['state_rdms']), 1)
+            self.assertEqual(len(parsed['state_rdms']), 2)
+            self.assertEqual(len(parsed['active_2rdms']['states']), 2)
+            self.assertEqual(len(parsed['rdm_archive']['states']), 2)
+            self.assertEqual([s['weight'] for s in parsed['rdm_archive']['states']], [0.5, 0.5])
+            self.assertEqual([s['selected'] for s in parsed['rdm_archive']['states']], [False, True])
             self.assertIsNotNone(parsed['active_2rdms'])
 
     def test_4c_dhf_and_krcasscf_active_2rdm_roundtrip(self):
@@ -112,7 +128,7 @@ class KnownValues(unittest.TestCase):
 
         mol_lih = gto.M(atom='Li 0 0 0; H 0 0 3.015', unit='Bohr', basis='sto-3g', verbose=0)
         mf_lih = scf.DHF(mol_lih).run()
-        mc4 = KRCASSCF(mf_lih, 2, 2).state_average_([0.5, 0.5]).run()
+        mc4 = KRCASSCF(mf_lih, 2, 2, nroots=2, weights=[0.5, 0.5]).run()
 
         with tempfile.TemporaryDirectory() as tmp:
             h5_dhf = Path(tmp) / 'he_dhf.h5'
@@ -135,10 +151,49 @@ class KnownValues(unittest.TestCase):
                 self.assertEqual(int(hf['system/is_four_component'][()]), 1)
                 self.assertIn('kramers_active_2rdm', hf['rdm'])
                 self.assertEqual(int(hf['rdm/kramers_active_2rdm/n_active'][()]), 4)
+                self.assertEqual(int(hf['rdm/kramers_active_2rdm/block_count'][()]), 2)
+                self.assertEqual(int(hf['rdm/state_catalog'].attrs['record_count']), 2)
             aimh5_format.aimh5_to_wfx(h5_kr, wfx_kr)
             p_kr = wfx_format.read_wfx(wfx_kr)
             self.assertTrue(p_kr['is_four_component'])
             self.assertIsNotNone(p_kr['relativistic'].get('kramers_active_2rdm'))
+
+    def test_4c_h2_zero_weight_root_survives_selected_state_roundtrip(self):
+        mol = gto.M(atom='H 0 0 -0.7; H 0 0 0.7', unit='Bohr', basis='sto-3g', verbose=0)
+        mf = scf.DHF(mol).run()
+        mc = KRCASSCF(mf, 2, 2, nroots=2, weights=[1.0, 0.0]).run()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_path = Path(tmp) / 'h2_krcasscf.aimh5'
+            wfx_path = Path(tmp) / 'h2_krcasscf.wfx'
+            aimh5_format.write_aimh5(h5_path, mc, state=1)
+
+            with h5py.File(h5_path, 'r') as hf:
+                catalog = hf['rdm/state_catalog']
+                self.assertEqual(int(catalog.attrs['record_count']), 2)
+                state0 = catalog['state_00000000000000000000']
+                state1 = catalog['state_00000000000000000001']
+                self.assertEqual(int(state0['state_id'][()]), 0)
+                self.assertEqual(int(state1['state_id'][()]), 1)
+                self.assertEqual(float(state0['ensemble_weight'][()]), 1.0)
+                self.assertEqual(float(state1['ensemble_weight'][()]), 0.0)
+                self.assertEqual(int(state0['selected'][()]), 0)
+                self.assertEqual(int(state1['selected'][()]), 1)
+                self.assertEqual(int(hf['rdm/kramers_1rdm/block_count'][()]), 2)
+                self.assertEqual(int(hf['rdm/kramers_active_2rdm/block_count'][()]), 2)
+                gamma2 = hf['rdm/tensors/record_00000000000000000002']
+                self.assertAlmostEqual(float(gamma2['trace_real'][()]), 2.0, places=10)
+                self.assertAlmostEqual(float(gamma2['expected_trace_real'][()]), 2.0, places=10)
+                self.assertEqual(int(gamma2['trace_verified'][()]), 1)
+
+            aimh5_format.aimh5_to_wfx(h5_path, wfx_path)
+            parsed = wfx_format.read_wfx(wfx_path)
+            self.assertEqual(len(parsed['rdm_archive']['states']), 2)
+            self.assertEqual([s['weight'] for s in parsed['rdm_archive']['states']], [1.0, 0.0])
+            self.assertEqual([s['selected'] for s in parsed['rdm_archive']['states']], [False, True])
+            pair_records = [r for r in parsed['rdm_archive']['tensors'] if r['rank'] == 2]
+            self.assertEqual(len(pair_records), 2)
+            self.assertAlmostEqual(pair_records[0]['trace'][0], 2.0, places=10)
 
     def test_multi_molecule_bundle_and_optional_aim_cli(self):
         mol_he = gto.M(atom='He 0 0 0', unit='Bohr', basis='sto-3g', verbose=0)
