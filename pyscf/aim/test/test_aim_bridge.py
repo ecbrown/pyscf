@@ -337,6 +337,39 @@ class TestPySCFAIMBridge(unittest.TestCase):
         self.assertTrue(any(issubclass(c.category, DeprecationWarning) for c in caught))
 
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_correlated_objects_are_refused_not_analysed_as_their_reference(self):
+        from pyscf import cc, mp
+        mol = gto.M(atom='H 0 0 0; H 0 0 1.4', unit='Bohr', basis='sto-3g', verbose=0)
+        mf = scf.RHF(mol).run()
+        for obj in (mp.MP2(mf).run(), cc.CCSD(mf).run()):
+            with self.assertRaisesRegex(NotImplementedError, 'natural-orbital'):
+                AIM(obj)
+        AIM(mf).close()  # the reference determinant itself is analysed
+
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_kohn_sham_handle_has_no_pair_density_and_wfx_carries_the_record(self):
+        mol = gto.M(atom='H 0 0 -0.7; H 0 0 0.7', unit='Bohr', basis='sto-3g', verbose=0)
+        mf = scf.RHF(mol).run()
+        ks = dft.RKS(mol, xc='pbe').run()
+        with AIM(mf) as w_hf, AIM(ks) as w_ks:
+            self.assertTrue(w_hf.bie_available)
+            self.assertFalse(w_ks.bie_available)
+            with self.assertWarns(RuntimeWarning):
+                res = w_ks.integrate_basins(compute_bie=True)
+            self.assertFalse(res['bie_available'])
+            self.assertTrue(np.isnan(res['sum_E_BIE']))
+            with tempfile.TemporaryDirectory() as td:
+                path_hf = os.path.join(td, 'rhf.wfx')
+                path_ks = os.path.join(td, 'rks.wfx')
+                w_hf.export_wfx(path_hf)
+                w_ks.export_wfx(path_ks)
+                rec = wfx_format.read_wfx(path_hf)['operator_record']
+                self.assertAlmostEqual(dict(rec['native_energy_terms']['terms'])['total'], mf.e_tot, places=12)
+                data_ks = wfx_format.read_wfx(path_ks)
+                self.assertTrue(data_ks['pair_density_unavailable'])
+                self.assertEqual(data_ks['operator_record']['xc_functional'], 'pbe')
+
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_libaim_abi_and_keith_1_to_84_wfx3(self):
         # the loaded library must be the one the vendored header declares
         self.assertEqual(get_version(), _bundle_header_version())
