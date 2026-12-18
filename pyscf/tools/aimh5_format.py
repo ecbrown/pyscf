@@ -294,7 +294,7 @@ def _write_default_placeholders(groups, aim_results=None, wfx_source_tag='AIM-WF
         _put_str_scalar(g_aim, 'status', 'pending')
         g_aim.create_dataset('has_topology', data=np.int32(0))
         g_aim.create_dataset('has_basins', data=np.int32(0))
-        g_aim.create_dataset('has_iqa', data=np.int32(0))
+        g_aim.create_dataset('has_bie', data=np.int32(0))
     else:
         _write_aim_results_into_groups(groups, aim_results)
 
@@ -310,7 +310,7 @@ def _write_aim_results_into_groups(groups, aim_results):
     summary = aim_results.get('summary') or {}
     topo = aim_results.get('topology')
     basins = aim_results.get('basins')
-    iqa = aim_results.get('iqa')
+    bie = aim_results.get('bie')
     tpaths = aim_results.get('traced_paths')
     ap = aim_results.get('approx_density')
     pers = aim_results.get('persistence_peaks')
@@ -322,7 +322,7 @@ def _write_aim_results_into_groups(groups, aim_results):
         g_aim.create_dataset('wall_time_sec', data=np.float64(summary['wall_time_sec']))
     g_aim.create_dataset('has_topology', data=np.int32(1 if topo is not None else 0))
     g_aim.create_dataset('has_basins', data=np.int32(1 if basins is not None else 0))
-    g_aim.create_dataset('has_iqa', data=np.int32(1 if iqa is not None else 0))
+    g_aim.create_dataset('has_bie', data=np.int32(1 if bie is not None else 0))
 
     if topo is not None:
         gtop = g_aim.create_group('topology')
@@ -356,12 +356,12 @@ def _write_aim_results_into_groups(groups, aim_results):
         gbas = g_aim.create_group('basins')
         atoms = basins.get('atoms') or []
         gbas.create_dataset('n_atoms', data=np.int32(basins['n_atoms']))
-        gbas.create_dataset('has_iqa', data=np.int32(1 if basins.get('has_iqa') else 0))
+        gbas.create_dataset('has_bie', data=np.int32(1 if basins.get('has_bie') else 0))
         gbas.create_dataset('errors_present', data=np.int32(1 if basins.get('errors_present') else 0))
         if atoms:
             gbas.create_dataset('atom_index', data=np.asarray([a['atom_index'] for a in atoms], dtype=np.int32))
             for k in ('nuclear_charge', 'N', 'q', 'volume', 'G', 'K', 'L',
-                      'E_virial', 'V_IQA', 'E_IQA', 'dV_surf', 'lambda_loc'):
+                      'V_BIE', 'E_BIE', 'dV_surf', 'lambda_loc'):
                 gbas.create_dataset(k, data=np.asarray([a[k] for a in atoms], dtype=np.float64))
             gbas.create_dataset('center', data=np.asarray([a['center'] for a in atoms], dtype=np.float64))
             gbas.create_dataset('dipole', data=np.asarray([a['dipole'] for a in atoms], dtype=np.float64))
@@ -371,35 +371,35 @@ def _write_aim_results_into_groups(groups, aim_results):
                 gbas.create_dataset('n_points', data=np.asarray([a['n_points'] for a in atoms], dtype=np.int64))
                 gbas.create_dataset('n_unconverged_panels', data=np.asarray([a['n_unconverged_panels'] for a in atoms], dtype=np.int32))
 
-    if iqa is not None:
-        giqa = g_aim.create_group('iqa')
-        giqa.create_dataset('n_atoms', data=np.int32(iqa['n_atoms']))
-        giqa.create_dataset('is_four_component', data=np.int32(1 if iqa.get('is_four_component') else 0))
+    if bie is not None:
+        gbie = g_aim.create_group('bie')
+        gbie.create_dataset('n_atoms', data=np.int32(bie['n_atoms']))
+        gbie.create_dataset('is_four_component', data=np.int32(1 if bie.get('is_four_component') else 0))
         for k in ('e_intra', 'e_inter_matrix', 'v_coul_matrix', 'v_xc_matrix',
                   'v_gaunt_matrix', 'v_breit_retard_matrix', 'v_nuc_rep_matrix', '4c_delta_ab'):
-            if k in iqa:
-                giqa.create_dataset(k, data=np.asarray(iqa[k], dtype=np.float64))
-        if 'atoms_4c' in iqa and iqa['atoms_4c']:
-            a4 = iqa['atoms_4c']
-            giqa.create_dataset('4c_converged', data=np.asarray([1 if a['converged'] else 0 for a in a4], dtype=np.int32))
+            if k in bie:
+                gbie.create_dataset(k, data=np.asarray(bie[k], dtype=np.float64))
+        if 'atoms_4c' in bie and bie['atoms_4c']:
+            a4 = bie['atoms_4c']
+            gbie.create_dataset('4c_converged', data=np.asarray([1 if a['converged'] else 0 for a in a4], dtype=np.int32))
             for fld in ('T_dirac', 'V_ne_self', 'V_ne_other', 'V_ne_total', 'V_nn_half',
                         'V_ee_coulomb_hartree', 'V_ee_coulomb_xc', 'V_ee_coulomb_total',
                         'V_ee_gaunt_hartree', 'V_ee_gaunt_xc', 'V_ee_gaunt_total',
                         'V_ee_breit_retard_hartree', 'V_ee_breit_retard_xc', 'V_ee_breit_retard_total',
                         'V_ee_breit_total', 'E_coulomb', 'E_dcg', 'E_dcb', 'lambda_loc'):
-                giqa.create_dataset(f'4c_{fld}', data=np.asarray([a[fld] for a in a4], dtype=np.float64))
-        if 'report_4c' in iqa and iqa['report_4c']:
-            r4 = iqa['report_4c']
-            giqa.create_dataset('4c_xc_tier', data=np.int32(r4['xc_tier']))
-            giqa.create_dataset('4c_finite_nucleus', data=np.int32(1 if r4['finite_nucleus'] else 0))
-            giqa.create_dataset('4c_closure_verified', data=np.int32(1 if r4['closure_verified'] else 0))
+                gbie.create_dataset(f'4c_{fld}', data=np.asarray([a[fld] for a in a4], dtype=np.float64))
+        if 'report_4c' in bie and bie['report_4c']:
+            r4 = bie['report_4c']
+            gbie.create_dataset('4c_xc_tier', data=np.int32(r4['xc_tier']))
+            gbie.create_dataset('4c_finite_nucleus', data=np.int32(1 if r4['finite_nucleus'] else 0))
+            gbie.create_dataset('4c_closure_verified', data=np.int32(1 if r4['closure_verified'] else 0))
             for fld in ('sum_N', 'sum_T_dirac', 'sum_V_ne', 'sum_V_nn', 'sum_V_ee_coulomb',
                         'sum_V_ee_gaunt', 'sum_V_ee_breit_retard', 'sum_V_ee_breit_total',
                         'sum_E_coulomb', 'sum_E_dcg', 'sum_E_dcb', 'ref_energy_total',
                         'closure_residual_N', 'closure_residual_T_dirac', 'closure_residual_V_ne',
                         'closure_residual_V_ee_coulomb', 'closure_residual_V_ee_gaunt',
                         'closure_residual_V_ee_breit_retard'):
-                giqa.create_dataset(f'4c_{fld}', data=np.float64(r4[fld]))
+                gbie.create_dataset(f'4c_{fld}', data=np.float64(r4[fld]))
 
     if tpaths is not None:
         gdbg = g_aim.require_group('debug')
@@ -3111,10 +3111,23 @@ def _write_4c_object_to_aimh5(
 # Pure-Python AIM HDF5 Results Reader
 # ---------------------------------------------------------------------------
 
+def _first_of(group, *names):
+    '''The first of ``names`` that exists in an h5py group (the 0.0.2 name first, then the 0.0.1 name).'''
+    for name in names:
+        if name in group:
+            return group[name]
+    return None
+
+
 def read_aimh5_results(h5_path, mol_id=None):
-    '''Read ``/aim/{topology,basins,iqa,debug/traced_paths}`` and
+    '''Read ``/aim/{topology,basins,bie,debug/traced_paths}`` and
     ``/approx_density`` (plus ``/system``, ``/geometry``, ``/integrals`` summary)
     from an ``AIM HDF5`` (``aimh5`` v1.0) container in pure Python ``h5py``.
+
+    AIM 0.0.2 renamed IQA to BIE (``/aim/bie``, ``has_bie``, ``V_BIE``, ``E_BIE``);
+    files of AIM 0.0.1 (``/aim/iqa``, ``has_iqa``, ``V_IQA``, ``E_IQA``) are read
+    into the same ``bie``/``has_bie``/``V_BIE``/``E_BIE`` result keys.  The
+    reserved ``E_virial`` column of 0.0.1 is not returned.
     '''
     h5_p, mid = _split_h5_spec(h5_path, mol_id=mol_id)
     out = {}
@@ -3130,7 +3143,8 @@ def read_aimh5_results(h5_path, mol_id=None):
         out['wall_time_sec'] = float(g_aim['wall_time_sec'][()]) if 'wall_time_sec' in g_aim else None
         out['has_topology'] = bool(int(g_aim['has_topology'][()])) if 'has_topology' in g_aim else ('topology' in g_aim)
         out['has_basins'] = bool(int(g_aim['has_basins'][()])) if 'has_basins' in g_aim else ('basins' in g_aim)
-        out['has_iqa'] = bool(int(g_aim['has_iqa'][()])) if 'has_iqa' in g_aim else ('iqa' in g_aim)
+        out['has_bie'] = bool(int(_first_of(g_aim, 'has_bie', 'has_iqa')[()])) if _first_of(
+            g_aim, 'has_bie', 'has_iqa') is not None else (('bie' in g_aim) or ('iqa' in g_aim))
 
         if 'topology' in g_aim:
             gtop = g_aim['topology']
@@ -3178,7 +3192,8 @@ def read_aimh5_results(h5_path, mol_id=None):
         if 'basins' in g_aim:
             gbas = g_aim['basins']
             nat = int(gbas['n_atoms'][()])
-            hiqa = bool(int(gbas['has_iqa'][()])) if 'has_iqa' in gbas else False
+            hbie_ds = _first_of(gbas, 'has_bie', 'has_iqa')
+            hbie = bool(int(hbie_ds[()])) if hbie_ds is not None else False
             epres = bool(int(gbas['errors_present'][()])) if 'errors_present' in gbas else False
             atoms = []
             if nat > 0 and 'N' in gbas:
@@ -3192,9 +3207,8 @@ def read_aimh5_results(h5_path, mol_id=None):
                 G_v = np.asarray(gbas['G'][:], dtype=np.float64)
                 K_v = np.asarray(gbas['K'][:], dtype=np.float64)
                 L_v = np.asarray(gbas['L'][:], dtype=np.float64)
-                Ev = np.asarray(gbas['E_virial'][:], dtype=np.float64)
-                Vi = np.asarray(gbas['V_IQA'][:], dtype=np.float64)
-                Ei = np.asarray(gbas['E_IQA'][:], dtype=np.float64)
+                Vi = np.asarray(_first_of(gbas, 'V_BIE', 'V_IQA')[:], dtype=np.float64)
+                Ei = np.asarray(_first_of(gbas, 'E_BIE', 'E_IQA')[:], dtype=np.float64)
                 dV = np.asarray(gbas['dV_surf'][:], dtype=np.float64)
                 lam = np.asarray(gbas['lambda_loc'][:], dtype=np.float64)
                 eN = np.asarray(gbas['radial_error_N'][:], dtype=np.float64) if epres and 'radial_error_N' in gbas else np.zeros(nat)
@@ -3213,9 +3227,8 @@ def read_aimh5_results(h5_path, mol_id=None):
                         'G': float(G_v[i]),
                         'K': float(K_v[i]),
                         'L': float(L_v[i]),
-                        'E_virial': float(Ev[i]),
-                        'V_IQA': float(Vi[i]),
-                        'E_IQA': float(Ei[i]),
+                        'V_BIE': float(Vi[i]),
+                        'E_BIE': float(Ei[i]),
                         'dV_surf': float(dV[i]),
                         'lambda_loc': float(lam[i]),
                         'radial_error_N': float(eN[i]),
@@ -3225,7 +3238,7 @@ def read_aimh5_results(h5_path, mol_id=None):
                     })
             out['basins'] = {
                 'n_atoms': nat,
-                'has_iqa': hiqa,
+                'has_bie': hbie,
                 'errors_present': epres,
                 'atoms': atoms,
                 'sum_N': float(sum(a['N'] for a in atoms if math.isfinite(a['N']))),
@@ -3235,19 +3248,19 @@ def read_aimh5_results(h5_path, mol_id=None):
         else:
             out['basins'] = None
 
-        if 'iqa' in g_aim:
-            giqa = g_aim['iqa']
-            iqa_d = {
-                'n_atoms': int(giqa['n_atoms'][()]),
-                'is_four_component': bool(int(giqa['is_four_component'][()])) if 'is_four_component' in giqa else False,
+        gbie = g_aim['bie'] if 'bie' in g_aim else (g_aim['iqa'] if 'iqa' in g_aim else None)
+        if gbie is not None:
+            bie_d = {
+                'n_atoms': int(gbie['n_atoms'][()]),
+                'is_four_component': bool(int(gbie['is_four_component'][()])) if 'is_four_component' in gbie else False,
             }
             for k in ('e_intra', 'e_inter_matrix', 'v_coul_matrix', 'v_xc_matrix',
                       'v_gaunt_matrix', 'v_breit_retard_matrix', 'v_nuc_rep_matrix', '4c_delta_ab'):
-                if k in giqa:
-                    iqa_d[k] = np.asarray(giqa[k][:], dtype=np.float64)
-            out['iqa'] = iqa_d
+                if k in gbie:
+                    bie_d[k] = np.asarray(gbie[k][:], dtype=np.float64)
+            out['bie'] = bie_d
         else:
-            out['iqa'] = None
+            out['bie'] = None
 
         if 'debug/traced_paths' in g_aim:
             gtp = g_aim['debug/traced_paths']

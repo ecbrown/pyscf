@@ -156,8 +156,8 @@ class AIMAtomResult(ctypes.Structure):
         ('K', c_double),
         ('L', c_double),
         ('reserved_energy', c_double),
-        ('V_IQA', c_double),
-        ('E_IQA', c_double),
+        ('V_BIE', c_double),
+        ('E_BIE', c_double),
         ('dV_surf', c_double),
         ('lambda_loc', c_double),
     ]
@@ -312,7 +312,7 @@ def _bind_libaim(dll):
     ]
     dll.aim_eval_maxwell_fields_batch.restype = c_int32
 
-    # 8. Basin + IQA integration
+    # 8. Basin + BIE integration
     dll.aim_wfn_xc_info.argtypes = [c_void_p, _p_i32, _p_f64, _p_f64]
     dll.aim_wfn_xc_info.restype = c_int32
 
@@ -529,8 +529,8 @@ def _atom_struct_to_dict(ar):
         'G': float(ar.G),
         'K': float(ar.K),
         'L': float(ar.L),
-        'V_IQA': float(ar.V_IQA),
-        'E_IQA': float(ar.E_IQA),
+        'V_BIE': float(ar.V_BIE),
+        'E_BIE': float(ar.E_BIE),
         'dV_surf': float(ar.dV_surf),
         'lambda_loc': float(ar.lambda_loc),
     }
@@ -973,7 +973,7 @@ def _build_slater_uhf_exchange_modes(mo_a_prim_rows, occ_a, mo_b_prim_rows, occ_
 
 class AIM:
     r'''Direct in-memory ``libaim`` wavefunction & AIM / 3D Punctured-Maxwell
-    IQA analyzer for PySCF objects and wavefunction files.
+    basin interaction energy (BIE) analyzer for PySCF objects and wavefunction files.
 
     Supported ``mf_or_mc`` inputs:
       - ``scf.hf.RHF``, ``scf.rohf.ROHF``, ``scf.uhf.UHF``, ``dft.rks.RKS``, ``dft.uks.UKS``
@@ -1740,7 +1740,7 @@ class AIM:
         self.close()
 
     # -----------------------------------------------------------------------
-    # Analytic Density, Maxwell Field, Critical Point, & Basin / IQA Kernels
+    # Analytic Density, Maxwell Field, Critical Point, & Basin / BIE Kernels
     # -----------------------------------------------------------------------
 
     def eval_density(self, coords_bohr, deriv=2, need_kin=True):
@@ -1784,10 +1784,10 @@ class AIM:
         }
 
     @property
-    def iqa_available(self):
+    def bie_available(self):
         '''False when the data of this wavefunction do not determine the pair density
         (for instance fractional occupations without a 2-RDM, or spinor rows without
-        explicit cumulant modes): ``libaim`` then computes no IQA quantity.
+        explicit cumulant modes): ``libaim`` then computes no BIE quantity.
         '''
         dll = _require_libaim()
         tier = c_int32(0)
@@ -1796,9 +1796,15 @@ class AIM:
             raise RuntimeError(f'aim_wfn_xc_info failed, {_status_text(rc)}')
         return int(tier.value) != AIM_XC_UNAVAILABLE
 
+    @property
+    def iqa_available(self):
+        '''Deprecated name of :attr:`bie_available` (AIM 0.0.2 renamed IQA to BIE).'''
+        warnings.warn('iqa_available is deprecated; use bie_available', DeprecationWarning, stacklevel=2)
+        return self.bie_available
+
     def eval_maxwell_fields(self, coords_bohr, punctured_atom=0):
         '''Evaluate analytical McMurchie-Davidson / Boys-Hermite electrostatic
-        potentials, electric fields, and 3D punctured-Maxwell IQA integrand `u_IQA,A(r)`.
+        potentials, electric fields, and 3D punctured-Maxwell BIE integrand `u_BIE,A(r)`.
         '''
         dll = _require_libaim()
         pts = np.ascontiguousarray(np.atleast_2d(coords_bohr), dtype=np.float64)
@@ -1807,13 +1813,13 @@ class AIM:
         E_tot = np.zeros((n_pts, 3), dtype=np.float64)
         phi_e = np.zeros(n_pts, dtype=np.float64)
         E_e = np.zeros((n_pts, 3), dtype=np.float64)
-        u_iqa = np.zeros(n_pts, dtype=np.float64)
+        u_bie = np.zeros(n_pts, dtype=np.float64)
 
         want_u = int(punctured_atom) >= 0
-        have_u = not want_u or self.iqa_available
+        have_u = not want_u or self.bie_available
         if not have_u:
-            u_iqa[:] = np.nan
-            warnings.warn('AIM: the pair density is undetermined; u_iqa is NaN',
+            u_bie[:] = np.nan
+            warnings.warn('AIM: the pair density is undetermined; u_bie is NaN',
                           RuntimeWarning, stacklevel=2)
 
         rc = int(dll.aim_eval_maxwell_fields_batch(
@@ -1826,7 +1832,7 @@ class AIM:
             E_tot.ctypes.data_as(_p_f64),
             phi_e.ctypes.data_as(_p_f64),
             E_e.ctypes.data_as(_p_f64),
-            u_iqa.ctypes.data_as(_p_f64) if have_u else None,
+            u_bie.ctypes.data_as(_p_f64) if have_u else None,
         ))
         if rc != AIM_OK:
             raise RuntimeError(f'aim_eval_maxwell_fields_batch failed, {_status_text(rc)}')
@@ -1835,7 +1841,7 @@ class AIM:
             'E_tot': E_tot,
             'phi_e': phi_e,
             'E_e': E_e,
-            'u_iqa': u_iqa,
+            'u_bie': u_bie,
         }
 
     def refine_cp(self, seed_xyz_bohr, krawczyk_box_halfwidth=1e-4):
@@ -1942,20 +1948,29 @@ class AIM:
         n_theta=None,
         n_phi=None,
         n_rad=None,
-        compute_iqa=True,
+        compute_bie=True,
         sym_mode=AIM_SYM_MAXIMAL,
         unfold_full_orbit=True,
+        compute_iqa=None,
     ):
-        '''Integrate zero-flux atomic basins and local 3D punctured-Maxwell IQA
-        energies atom by atom via ``aim_host_integrate_basins``.
+        '''Integrate zero-flux atomic basins and local 3D punctured-Maxwell basin
+        interaction energies (BIE) atom by atom via ``aim_host_integrate_basins``.
 
         libaim 0.0.2 integrates every basin adaptively to the tolerances of the
         host adapter (0.00005 electrons and 0.0003 hartree per atom), so the
         fixed grids ``n_theta``, ``n_phi`` and ``n_rad`` of libaim 0.0.1 no longer
         exist: the three arguments are ignored (kept only so that existing calls
         still run).  ``sym_mode`` and ``unfold_full_orbit`` are ignored as well.
+        ``compute_iqa`` is the deprecated name of ``compute_bie``.
+
+        The result holds ``E_BIE``/``V_BIE`` per atom, ``sum_E_BIE`` and
+        ``bie_available`` (False, with NaN energies, when the data do not determine
+        the pair density).
         '''
         _warn_ignored_grid(n_theta, n_phi, n_rad)
+        if compute_iqa is not None:
+            warnings.warn('compute_iqa is deprecated; use compute_bie', DeprecationWarning, stacklevel=2)
+            compute_bie = compute_iqa
         dll = _require_libaim()
         nat = self.natoms
         atoms_c = (AIMAtomResult * nat)()
@@ -1973,7 +1988,7 @@ class AIM:
             self._ptr,
             z_p,
             xyz_p,
-            1 if compute_iqa else 0,
+            1 if compute_bie else 0,
             int(sym_mode),
             1 if unfold_full_orbit else 0,
             atoms_c,
@@ -1988,8 +2003,8 @@ class AIM:
             raise RuntimeError(f'aim_host_integrate_basins failed, {_status_text(rc)}')
         if rc == AIM_ERR_UNSUPPORTED:
             warnings.warn(
-                'AIM: IQA is not available (the data do not determine the pair density); '
-                'V_IQA, E_IQA and sum_E_IQA are NaN', RuntimeWarning, stacklevel=2)
+                'AIM: BIE is not available (the data do not determine the pair density); '
+                'V_BIE, E_BIE and sum_E_BIE are NaN', RuntimeWarning, stacklevel=2)
 
         atoms = [_atom_struct_to_dict(atoms_c[i]) for i in range(nat)]
         for i, atom in enumerate(atoms):
@@ -2013,14 +2028,14 @@ class AIM:
         return {
             'converged': n_unconv.value == 0,
             'n_unconverged_atoms': int(n_unconv.value),
-            'iqa_available': bool(compute_iqa) and rc == AIM_OK,
+            'bie_available': bool(compute_bie) and rc == AIM_OK,
             'atoms': atoms,
             'n_unique_computed': int(n_uniq.value),
             'N_closure_error': float(summary[0]),
             'sum_N': float(sum(a['N'] for a in atoms)),
             'sum_q': float(sum(a['q'] for a in atoms)),
             'sum_L': float(summary[1]),
-            'sum_E_IQA': float(summary[2]),
+            'sum_E_BIE': float(summary[2]),
             'max_abs_L': float(summary[3]),
         }
 
@@ -2029,18 +2044,20 @@ class AIM:
         n_theta=None,
         n_phi=None,
         n_rad=None,
-        compute_iqa=True,
+        compute_bie=True,
         sym_mode=AIM_SYM_MAXIMAL,
+        compute_iqa=None,
     ):
-        '''Run full critical-point topology + zero-flux basin / 3D IQA integration.
+        '''Run full critical-point topology + zero-flux basin / 3D BIE integration.
         ``n_theta``, ``n_phi`` and ``n_rad`` are ignored, see :meth:`integrate_basins`.'''
         topo = self.find_critical_points()
         basins = self.integrate_basins(
             n_theta=n_theta,
             n_phi=n_phi,
             n_rad=n_rad,
-            compute_iqa=compute_iqa,
+            compute_bie=compute_bie,
             sym_mode=sym_mode,
+            compute_iqa=compute_iqa,
         )
         return {'topology': topo, 'basins': basins}
 

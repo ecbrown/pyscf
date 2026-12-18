@@ -15,6 +15,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -29,13 +30,21 @@ from pyscf.tools import aimh5_format, wfx_format
 
 
 def _find_aim_cli():
-    candidates = [
-        os.environ.get('AIM_BIN', ''),
-        shutil.which('aim') or '',
-        '/home/ecbrown/src/aim/build/bin/aim',
-    ]
-    for path in candidates:
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+    '''The ``aim`` command line of release 0.0.2 or later (``AIM_BIN``, then PATH), or None.
+
+    The 0.0.2 command line renamed ``--iqa`` to ``--bie`` and refuses the old flag,
+    so an older ``aim`` found by accident would test the wrong release.
+    '''
+    for path in (os.environ.get('AIM_BIN', ''), shutil.which('aim') or ''):
+        if not (path and os.path.isfile(path) and os.access(path, os.X_OK)):
+            continue
+        try:
+            text = subprocess.run([path, '--version'], check=True, capture_output=True,
+                                  text=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        m = re.match(r'aim (\d+)\.(\d+)\.(\d+)', text)
+        if m and tuple(int(g) for g in m.groups()) >= (0, 0, 2):
             return path
     return None
 
@@ -232,7 +241,7 @@ class KnownValues(unittest.TestCase):
                         '--in-h5', str(in_h5),
                         '--out-h5', str(out_h5),
                         '--out-wfx', str(out_wfx),
-                        '--iqa', 'auto',
+                        '--bie', 'auto',
                         '--ints', '1',
                         '--threads', '2',
                     ],

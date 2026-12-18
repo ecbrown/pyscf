@@ -368,6 +368,64 @@ def test_h2o_c2v_rhf_tdhf_rpa_and_wfx_roundtrip(basis, tmp_path):
 def test_read_aim_results_augmented_wfx_blocks():
     sample = """<AIM Results Summary>
 status completed
+engine_version 0.0.2
+wall_time_sec 1.25000000000000000e-01
+has_topology 1
+has_basins 1
+has_bie 1
+is_four_component 0
+has_approx_density 1
+has_traced_paths 1
+</AIM Results Summary>
+<AIM Critical Points>
+ 1 1 0 0 0 1 1 0 1 1 0 0 1 0 0 4 0 0 0
+ 1 3 -3 1 1 0.0 0.0 0.0 3.5 0.0 -10.0 -10.0 -10.0 -30.0 1.0e-8
+</AIM Critical Points>
+<AIM Atomic Basins>
+ 1 1 1 2
+ 1 2.0 0.0 0.0 0.0 2.0 0.0 0.0 0.0 0.0 10.0 2.86 2.86 0.0 -2.86 -2.86 0.0 1.0 1.0e-7 1.0e-7 500 0
+</AIM Atomic Basins>
+<AIM BIE>
+ 1 0
+<AIM BIE e_intra>
+ -2.86000000000000000e+00
+</AIM BIE e_intra>
+<AIM BIE e_inter_matrix>
+ 0.0
+</AIM BIE e_inter_matrix>
+</AIM BIE>
+<AIM Traced Paths>
+ 1 2
+<AIM Traced Path Meta>
+ 1 3 0 0 1 1 2 0 1 0.4 1.0 3.5
+</AIM Traced Path Meta>
+<AIM Traced Path Points>
+ 0.4 0.0 0.0 1.0 2.0
+ 0.0 0.0 0.0 3.5 0.0
+</AIM Traced Path Points>
+</AIM Traced Paths>
+"""
+    parsed = wfx_format.read_aim_results(sample)
+    assert parsed['summary']['status'] == 'completed'
+    assert parsed['summary']['engine_version'] == '0.0.2'
+    assert parsed['topology']['counts_nbrc'] == (1, 0, 0, 0)
+    assert parsed['topology']['cps'][0]['local_test_passed'] is True
+    assert np.isclose(parsed['basins']['sum_N'], 2.0)
+    assert np.allclose(parsed['bie']['e_intra'], [-2.86])
+    assert parsed['basins']['has_bie'] is True
+    # layout 2 has no reserved energy column: V, E, dV, lambda, radial errors, counts
+    atom = parsed['basins']['atoms'][0]
+    assert np.isclose(atom['V_BIE'], -2.86) and np.isclose(atom['E_BIE'], -2.86)
+    assert np.isclose(atom['dV_surf'], 0.0) and np.isclose(atom['lambda_loc'], 1.0)
+    assert np.isclose(atom['radial_error_N'], 1.0e-7) and atom['n_points'] == 500
+    assert atom['n_unconverged_panels'] == 0
+    assert parsed['traced_paths']['n_paths'] == 1
+    assert parsed['traced_paths']['points_xyz'].shape == (2, 3)
+
+
+def test_read_aim_results_legacy_iqa_wfx_blocks():
+    sample = """<AIM Results Summary>
+status completed
 engine_version 0.0.1
 wall_time_sec 1.25000000000000000e-01
 has_topology 1
@@ -405,13 +463,19 @@ has_traced_paths 1
 </AIM Traced Path Points>
 </AIM Traced Paths>
 """
+    # AIM 0.0.1 spelling: <AIM IQA ...>, three-number basin header, E_virial column
     parsed = wfx_format.read_aim_results(sample)
     assert parsed['summary']['status'] == 'completed'
     assert parsed['summary']['engine_version'] == '0.0.1'
     assert parsed['topology']['counts_nbrc'] == (1, 0, 0, 0)
     assert parsed['topology']['cps'][0]['local_test_passed'] is True
     assert np.isclose(parsed['basins']['sum_N'], 2.0)
-    assert np.allclose(parsed['iqa']['e_intra'], [-2.86])
+    assert np.allclose(parsed['bie']['e_intra'], [-2.86])
+    assert parsed['basins']['has_bie'] is True
+    assert np.isclose(parsed['basins']['atoms'][0]['V_BIE'], -2.86)
+    assert np.isclose(parsed['basins']['atoms'][0]['E_BIE'], -2.86)
+    assert np.isclose(parsed['basins']['atoms'][0]['dV_surf'], 0.0)
+    assert parsed['basins']['atoms'][0]['n_points'] == 500
     assert parsed['traced_paths']['n_paths'] == 1
     assert parsed['traced_paths']['points_xyz'].shape == (2, 3)
 

@@ -14,8 +14,8 @@
 # limitations under the License.
 
 '''
-PySCF Atoms in Molecules (`AIM`) and 3D Punctured-Maxwell Interacting Quantum
-Atoms (`IQA`) Module (optional ``libaim`` ISO C17 Amalgamation).
+PySCF Atoms in Molecules (`AIM`) and 3D Punctured-Maxwell basin interaction
+energy (`BIE`) Module (optional ``libaim`` ISO C17 Amalgamation).
 '''
 
 from pyscf.aim.bridge import (

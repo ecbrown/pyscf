@@ -82,6 +82,11 @@ from pyscf.aim import (
 _AIM_LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(lib.__file__)), 'aim')
 
 
+def bridge_atom_fields():
+    from pyscf.aim.bridge import AIMAtomResult
+    return list(AIMAtomResult._fields_)
+
+
 def _bundle_header_version():
     '''``(major, minor, patch)`` of the vendored hosted header ``lib/aim/aim.h``.'''
     with open(os.path.join(_AIM_LIB_DIR, 'aim.h'), encoding='utf-8') as fh:
@@ -306,6 +311,31 @@ class TestPySCFAIMBridge(unittest.TestCase):
         self.assertEqual(
             '.'.join(str(v) for v in _bundle_header_version()), stamp['aim_version'])
 
+    def test_fixed_grid_arguments_are_ignored_with_a_deprecation_warning(self):
+        import warnings
+        from pyscf.aim import bridge
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            bridge._warn_ignored_grid(None, None, None)
+            self.assertEqual(len(caught), 0)
+            bridge._warn_ignored_grid(24, None, 40)
+        self.assertEqual(len(caught), 1)
+        self.assertTrue(issubclass(caught[0].category, DeprecationWarning))
+        self.assertIn('n_theta, n_rad', str(caught[0].message))
+        self.assertIn('0.0.2', str(caught[0].message))
+
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_bie_names_and_deprecated_iqa_alias(self):
+        import warnings
+        mol = gto.M(atom='H 0 0 0; H 0 0 1.4', unit='Bohr', basis='sto-3g', verbose=0)
+        w = AIM(scf.RHF(mol).run())
+        self.assertTrue(w.bie_available)
+        self.assertEqual([n for n, _ in bridge_atom_fields() if n.endswith('BIE')], ['V_BIE', 'E_BIE'])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            self.assertTrue(w.iqa_available)
+        self.assertTrue(any(issubclass(c.category, DeprecationWarning) for c in caught))
+
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_libaim_abi_and_keith_1_to_84_wfx3(self):
         # the loaded library must be the one the vendored header declares
@@ -390,7 +420,7 @@ B    I
     def test_b2_anion_sacasscf_dissociation_benchmark(self):
         bond_lengths = (2.60, 3.07, 4.50, 8.00, 12.00)
         cyl_pts = np.array([[0.7, 0.0, 0.4], [0.0, 0.7, 0.4]], dtype=np.float64)
-        grid_kw = dict(n_theta=28, n_phi=56, n_rad=52, compute_iqa=True)
+        grid_kw = dict(compute_bie=True)
 
         rows = {}
         with tempfile.TemporaryDirectory() as td:
@@ -423,7 +453,7 @@ B    I
                     self.assertEqual(bas_sa['n_unique_computed'], 2)
                     self.assertEqual(bas_c1['n_unique_computed'], 2)
                     self.assertLess(abs(bas_sa['atoms'][1]['N'] - bas_c1['atoms'][1]['N']), 1e-11)
-                    self.assertLess(abs(bas_sa['sum_E_IQA'] - bas_c1['sum_E_IQA']), 1e-10)
+                    self.assertLess(abs(bas_sa['sum_E_BIE'] - bas_c1['sum_E_BIE']), 1e-10)
 
                 wfx_path = os.path.join(td, f'b2_anion_r_{R:.2f}.wfx')
                 aim_sa.export_wfx(wfx_path)
@@ -432,8 +462,8 @@ B    I
                 bas_wfx = aim_wfx.integrate_basins(**grid_kw)
                 for a_mem, a_fil in zip(bas_sa['atoms'], bas_wfx['atoms']):
                     self.assertLess(abs(a_mem['N'] - a_fil['N']), 1e-12)
-                    self.assertLess(abs(a_mem['E_IQA'] - a_fil['E_IQA']), 1e-12)
-                self.assertLess(abs(bas_sa['sum_E_IQA'] - bas_wfx['sum_E_IQA']), 1e-12)
+                    self.assertLess(abs(a_mem['E_BIE'] - a_fil['E_BIE']), 1e-12)
+                self.assertLess(abs(bas_sa['sum_E_BIE'] - bas_wfx['sum_E_BIE']), 1e-12)
 
                 dm1_list, dm2_list = mc_pi.fcisolver.states_make_rdm12(
                     mc_pi.ci, mc_pi.ncas, mc_pi.nelecas
@@ -442,7 +472,7 @@ B    I
                 rdm1_act = np.einsum('k,kpq->pq', w, dm1_list)
                 rdm2_act = np.einsum('k,kpqrs->pqrs', w, dm2_list)
                 aim_1rdm = AIM(mc_pi, use_2rdm=False)
-                self.assertFalse(aim_1rdm.iqa_available)
+                self.assertFalse(aim_1rdm.bie_available)
                 _set_explicit_pair_density(aim_1rdm, mc_pi, rdm1_act)
                 bas_1rdm = aim_1rdm.integrate_basins(**grid_kw)
 
@@ -457,7 +487,7 @@ B    I
                     aim_uncorr_ab = AIM(mc_pi, use_2rdm=True)
                     _set_explicit_pair_density(aim_uncorr_ab, mc_pi, rdm1_act, p2_uncorr_ab)
                     bas_uncorr_ab = aim_uncorr_ab.integrate_basins(**grid_kw)
-                    inter_repulsion = bas_uncorr_ab['sum_E_IQA'] - bas_sa['sum_E_IQA']
+                    inter_repulsion = bas_uncorr_ab['sum_E_BIE'] - bas_sa['sum_E_BIE']
                     self.assertAlmostEqual(
                         inter_repulsion, 0.25 / R, delta=(7.0e-3 if R < 10.0 else 5.0e-4)
                     )
@@ -468,13 +498,13 @@ B    I
                     'N_B': bas_sa['atoms'][0]['N'],
                     'q_B': bas_sa['atoms'][0]['q'],
                     'N_B_q': bas_q['atoms'][0]['N'],
-                    'e_iqa_2rdm': bas_sa['sum_E_IQA'],
-                    'e_iqa_1rdm': bas_1rdm['sum_E_IQA'],
-                    'e_iqa_quartet': bas_q['sum_E_IQA'],
+                    'e_bie_2rdm': bas_sa['sum_E_BIE'],
+                    'e_bie_1rdm': bas_1rdm['sum_E_BIE'],
+                    'e_bie_quartet': bas_q['sum_E_BIE'],
                     'drho_sa': drho_sa,
                     'drho_ss': drho_ss,
                     'dn_wfx3': float(abs(bas_sa['atoms'][0]['N'] - bas_wfx['atoms'][0]['N'])),
-                    'deiqa_wfx3': float(abs(bas_sa['sum_E_IQA'] - bas_wfx['sum_E_IQA'])),
+                    'debie_wfx3': float(abs(bas_sa['sum_E_BIE'] - bas_wfx['sum_E_BIE'])),
                     'inter_repulsion_cancelled': inter_repulsion,
                 }
         TestPySCFAIMBridge.last_b2_rows = rows
@@ -484,17 +514,17 @@ B    I
             ir_str = f"{rw['inter_repulsion_cancelled']:+.6f} (0.25/R={0.25/R:+.6f})" if rw['inter_repulsion_cancelled'] is not None else 'N/A'
             print(
                 f"R={R:5.2f} | E(2Pi_u)={rw['e_2pi_u']:.8f} | E(4Sig_g-)={rw['e_4sigma_g']:.8f} | "
-                f"N(B)={rw['N_B']:.6f} | Q(B)={rw['q_B']:+.6f} | E_IQA(2RDM)={rw['e_iqa_2rdm']:.6f} | "
-                f"E_IQA(1RDM)={rw['e_iqa_1rdm']:.6f} | dE_inter={ir_str} | "
+                f"N(B)={rw['N_B']:.6f} | Q(B)={rw['q_B']:+.6f} | E_BIE(2RDM)={rw['e_bie_2rdm']:.6f} | "
+                f"E_BIE(1RDM)={rw['e_bie_1rdm']:.6f} | dE_inter={ir_str} | "
                 f"|drho_SA|={rw['drho_sa']:.2e} | |drho_SS|={rw['drho_ss']:.2e} | "
-                f"|dN_WFX3|={rw['dn_wfx3']:.2e} | |dEIQA_WFX3|={rw['deiqa_wfx3']:.2e}"
+                f"|dN_WFX3|={rw['dn_wfx3']:.2e} | |dEBIE_WFX3|={rw['debie_wfx3']:.2e}"
             )
 
         self.assertLess(rows[2.60]['e_2pi_u'], rows[2.60]['e_4sigma_g'])
         self.assertLess(rows[3.07]['e_4sigma_g'], rows[3.07]['e_2pi_u'])
         self.assertLess(abs(rows[12.00]['e_2pi_u'] - rows[12.00]['e_4sigma_g']), 4e-3)
-        self.assertLess(abs(rows[12.00]['e_iqa_2rdm'] - rows[12.00]['e_2pi_u']), 1.2e-2)
-        self.assertGreater(rows[12.00]['e_iqa_1rdm'] - rows[12.00]['e_iqa_2rdm'], 0.40)
+        self.assertLess(abs(rows[12.00]['e_bie_2rdm'] - rows[12.00]['e_2pi_u']), 1.2e-2)
+        self.assertGreater(rows[12.00]['e_bie_1rdm'] - rows[12.00]['e_bie_2rdm'], 0.40)
 
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_krgasscf_scf_fci_relativistic_and_ecp_edf(self):
@@ -522,7 +552,7 @@ B    I
         rho_kr = aim_kr.eval_density(cyl_pts, deriv=0, need_kin=False)['rho']
         self.assertLess(abs(rho_kr[0] - rho_kr[1]), 1e-12)
 
-        bas_kr = aim_kr.integrate_basins(n_theta=24, n_phi=48, n_rad=44, compute_iqa=True)
+        bas_kr = aim_kr.integrate_basins(compute_bie=True)
         for atom_res in bas_kr['atoms']:
             self.assertAlmostEqual(atom_res['N'], 5.500, delta=0.002)
             self.assertAlmostEqual(atom_res['q'], -0.500, delta=0.002)
@@ -531,16 +561,16 @@ B    I
             kr_wfx = os.path.join(td, 'b2_anion_x2c_krgasscf.wfx')
             aim_kr.export_wfx(kr_wfx)
             bas_kr_wfx = AIM.from_file(kr_wfx).integrate_basins(
-                n_theta=24, n_phi=48, n_rad=44, compute_iqa=True
+                compute_bie=True
             )
             self.assertLess(abs(bas_kr['atoms'][0]['N'] - bas_kr_wfx['atoms'][0]['N']), 1e-12)
-            self.assertLess(abs(bas_kr['sum_E_IQA'] - bas_kr_wfx['sum_E_IQA']), 1e-12)
+            self.assertLess(abs(bas_kr['sum_E_BIE'] - bas_kr_wfx['sum_E_BIE']), 1e-12)
 
         mf_sf = make_2c_bp1e_scf(mol_b2, so_scale=0.0)
         mc_sf = KRGASSCF(mf_sf, [4], [7], [7], ncore=2, nroots=4)
         mc_sf.kernel()
         aim_sf = AIM(mc_sf, use_2rdm=True)
-        bas_sf = aim_sf.integrate_basins(n_theta=22, n_phi=44, n_rad=40, compute_iqa=True)
+        bas_sf = aim_sf.integrate_basins(compute_bie=True)
         self.assertAlmostEqual(bas_sf['atoms'][0]['N'], 5.500, delta=0.002)
 
         mol_lih = gto.M(atom='Li 0 0 0; H 0 0 3.015', unit='Bohr', basis='sto-3g', cart=False, verbose=0)
@@ -550,13 +580,13 @@ B    I
         ci_fci = fci.FCI(mf_rhf).run()
         mf_dhf = scf.DHF(mol_lih).set(conv_tol=1e-12).run()
 
-        b_rhf = AIM(mf_rhf).integrate_basins(n_theta=20, n_phi=40, n_rad=40, compute_iqa=True)
-        b_uhf = AIM(mf_uhf).integrate_basins(n_theta=20, n_phi=40, n_rad=40, compute_iqa=True)
-        b_rks = AIM(mf_rks).integrate_basins(n_theta=20, n_phi=40, n_rad=40, compute_iqa=False)
-        b_fci = AIM(ci_fci).integrate_basins(n_theta=20, n_phi=40, n_rad=40, compute_iqa=True)
-        b_dhf = AIM(mf_dhf).integrate_basins(n_theta=20, n_phi=40, n_rad=40, compute_iqa=False)
+        b_rhf = AIM(mf_rhf).integrate_basins(compute_bie=True)
+        b_uhf = AIM(mf_uhf).integrate_basins(compute_bie=True)
+        b_rks = AIM(mf_rks).integrate_basins(compute_bie=False)
+        b_fci = AIM(ci_fci).integrate_basins(compute_bie=True)
+        b_dhf = AIM(mf_dhf).integrate_basins(compute_bie=False)
 
-        self.assertLess(abs(b_rhf['sum_E_IQA'] - b_uhf['sum_E_IQA']), 1e-5)
+        self.assertLess(abs(b_rhf['sum_E_BIE'] - b_uhf['sum_E_BIE']), 1e-5)
         self.assertAlmostEqual(b_rks['sum_N'], 4.0, delta=0.01)
         self.assertAlmostEqual(b_fci['sum_N'], 4.0, delta=0.01)
         self.assertAlmostEqual(b_dhf['sum_N'], 4.0, delta=0.02)
@@ -567,12 +597,12 @@ B    I
         mf_rohf = scf.ROHF(mol_lihp).run()
         mf_uks = dft.UKS(mol_lihp, xc='pbe').run()
         self.assertAlmostEqual(
-            AIM(mf_rohf).integrate_basins(n_theta=18, n_phi=36, n_rad=36, compute_iqa=False)['sum_N'],
+            AIM(mf_rohf).integrate_basins(compute_bie=False)['sum_N'],
             3.0,
             delta=0.01,
         )
         self.assertAlmostEqual(
-            AIM(mf_uks).integrate_basins(n_theta=18, n_phi=36, n_rad=36, compute_iqa=False)['sum_N'],
+            AIM(mf_uks).integrate_basins(compute_bie=False)['sum_N'],
             3.0,
             delta=0.01,
         )
@@ -589,7 +619,7 @@ B    I
         aim_edf = AIM(mf_nah, restore_ecp_edf=True)
         cp_na = aim_edf.refine_cp([0.0, 0.0, 0.0])
         self.assertEqual(cp_na['signature'], -3)
-        bas_nah = aim_edf.integrate_basins(n_theta=22, n_phi=44, n_rad=48, compute_iqa=False)
+        bas_nah = aim_edf.integrate_basins(compute_bie=False)
         self.assertAlmostEqual(bas_nah['sum_N'], 12.0, delta=0.02)
         self.assertGreater(bas_nah['atoms'][0]['q'], 0.7)
 
@@ -597,13 +627,13 @@ B    I
             edf_wfx = os.path.join(td, 'nah_ecp_edf.wfx')
             aim_edf.export_wfx(edf_wfx)
             bas_nah_wfx = AIM.from_file(edf_wfx).integrate_basins(
-                n_theta=22, n_phi=44, n_rad=48, compute_iqa=False
+                compute_bie=False
             )
             self.assertLess(abs(bas_nah['atoms'][0]['N'] - bas_nah_wfx['atoms'][0]['N']), 1e-12)
 
         aim_geom = geometry_aim('B 0 0 -1.535; B 0 0 1.535', charge=-1, spin=1, unit='Bohr')
         self.assertFalse(aim_geom.cart)
-        bas_geom = aim_geom.integrate_basins(n_theta=22, n_phi=44, n_rad=44, compute_iqa=False)
+        bas_geom = aim_geom.integrate_basins(compute_bie=False)
         self.assertAlmostEqual(bas_geom['atoms'][0]['N'], 5.500, delta=0.002)
         self.assertAlmostEqual(bas_geom['atoms'][1]['N'], 5.500, delta=0.002)
 
@@ -619,7 +649,7 @@ B    I
         mf.e_tot = 0.0
         w = AIM(mf, use_2rdm=False)
         with self.assertWarns(RuntimeWarning):
-            res = w.integrate_basins(n_theta=24, n_phi=48, n_rad=40, compute_iqa=False)
+            res = w.integrate_basins(compute_bie=False)
         self.assertEqual(res['n_unique_computed'], 2)
         self.assertAlmostEqual(res['atoms'][0]['N'], 1.0, delta=1e-4)
         self.assertAlmostEqual(res['atoms'][1]['N'], 0.0, delta=1e-4)
@@ -638,7 +668,7 @@ B    I
         cr = AIMCrystal.create_rocksalt_lih(7.716, nk_mp=4)
         with self.assertRaisesRegex(RuntimeError, 'status -8'):
             cr.torus_topology()
-        cell = cr.integrate_cell(n_theta=6, n_phi=12, n_rad=10)
+        cell = cr.integrate_cell()
         self.assertTrue(all(np.isnan(atom['r_bcp']) for atom in cell['atoms']))
         cr.close()
 
@@ -700,8 +730,8 @@ B    I
         topo_lih = res_lih.torus_topology()
         self.assertEqual(topo_lih['euler'], 0)
 
-        cell_lih_sym = res_lih.integrate_cell(n_theta=12, n_phi=24, n_rad=22, sym_mode=AIM_SYM_MAXIMAL)
-        cell_lih_c1 = res_lih.integrate_cell(n_theta=12, n_phi=24, n_rad=22, sym_mode=AIM_SYM_C1)
+        cell_lih_sym = res_lih.integrate_cell(sym_mode=AIM_SYM_MAXIMAL)
+        cell_lih_c1 = res_lih.integrate_cell(sym_mode=AIM_SYM_C1)
         self.assertGreater(cell_lih_sym['atoms'][0]['q'], 0.70)
         self.assertLess(abs(cell_lih_sym['atoms'][0]['N'] - cell_lih_c1['atoms'][0]['N']), 8e-3)
         res_lih.close()
@@ -728,7 +758,7 @@ B    I
         self.assertEqual(topo_li['counts_nbrc'], (1, 7, 12, 6))
         self.assertEqual(topo_li['euler'], 0)
 
-        cell_li = res_li.integrate_cell(n_theta=20, n_phi=40, n_rad=32)
+        cell_li = res_li.integrate_cell()
         self.assertAlmostEqual(cell_li['atoms'][0]['N'], 3.000, delta=3e-3)
         self.assertLess(abs(cell_li['atoms'][0]['L']), 2e-3)
         res_li.close()

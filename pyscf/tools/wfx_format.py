@@ -1444,6 +1444,7 @@ def read_wfx(filename):
         'AIM Results Summary',
         'AIM Critical Points',
         'AIM Atomic Basins',
+        'AIM BIE',
         'AIM IQA',
         'AIM Approximate Density Summary',
         'AIM Persistence Peaks',
@@ -4315,9 +4316,16 @@ def read_aim_results(wfx_path_or_text):
     ``.wfx`` file path or raw WFX text string.
 
     Parses ``<AIM Results Summary>``, ``<AIM Critical Points>``,
-    ``<AIM Atomic Basins>``, ``<AIM IQA>``, ``<AIM Approximate Density Summary>``,
+    ``<AIM Atomic Basins>``, ``<AIM BIE>``, ``<AIM Approximate Density Summary>``,
     ``<AIM Persistence Peaks>``, and ``<AIM Traced Paths>`` when present.
     Returns ``None`` if no ``<AIM ...>`` result blocks exist.
+
+    AIM 0.0.2 renamed the basin interaction energy from IQA to BIE: the block is
+    ``<AIM BIE>`` (basin energies ``V_BIE``/``E_BIE``, result key ``'bie'``,
+    ``'has_bie'``).  ``<AIM IQA ...>`` files of AIM 0.0.1 are still read, into the
+    same keys.  The ``<AIM Atomic Basins>`` rows have two layouts, told apart by
+    an optional fourth header number: none or ``1`` for 0.0.1 (a reserved energy
+    column precedes ``V``/``E``), ``2`` for 0.0.2 (no such column).
     '''
     if isinstance(wfx_path_or_text, os.PathLike) or (
         isinstance(wfx_path_or_text, str)
@@ -4333,12 +4341,16 @@ def read_aim_results(wfx_path_or_text):
     sum_body = _extract_xml_span(text, 'AIM Results Summary')
     cp_body = _extract_xml_span(text, 'AIM Critical Points')
     bas_body = _extract_xml_span(text, 'AIM Atomic Basins')
-    iqa_body = _extract_xml_span(text, 'AIM IQA')
+    bie_prefix = 'AIM BIE'
+    bie_body = _extract_xml_span(text, bie_prefix)
+    if bie_body is None:  # AIM 0.0.1 name
+        bie_prefix = 'AIM IQA'
+        bie_body = _extract_xml_span(text, bie_prefix)
     ap_body = _extract_xml_span(text, 'AIM Approximate Density Summary')
     pers_body = _extract_xml_span(text, 'AIM Persistence Peaks')
     tp_body = _extract_xml_span(text, 'AIM Traced Paths')
 
-    if not any(b is not None for b in (sum_body, cp_body, bas_body, iqa_body, ap_body, pers_body, tp_body)):
+    if not any(b is not None for b in (sum_body, cp_body, bas_body, bie_body, ap_body, pers_body, tp_body)):
         return None
 
     res = {}
@@ -4422,17 +4434,24 @@ def read_aim_results(wfx_path_or_text):
             }
 
     if bas_body is not None:
-        toks = bas_body.split()
-        if len(toks) >= 3:
-            nat = int(toks[0])
-            has_iqa = bool(int(toks[1]))
-            errors_present = bool(int(toks[2]))
+        lines = [ln for ln in bas_body.splitlines() if ln.strip()]
+        head = lines[0].split() if lines else []
+        if len(head) >= 3:
+            nat = int(head[0])
+            has_bie = bool(int(head[1]))
+            errors_present = bool(int(head[2]))
+            layout = int(head[3]) if len(head) > 3 else 1
+            if layout not in (1, 2):
+                raise ValueError(f'unknown <AIM Atomic Basins> row layout {layout}')
+            toks = ' '.join(lines[1:]).split()
+            idx = 0
+            row_len = 22 if layout == 2 else 23
+            off = 14 if layout == 2 else 15  # first of V, E after the L column
             atoms = []
-            idx = 3
             for _ in range(nat):
-                if idx + 23 > len(toks):
+                if idx + row_len > len(toks):
                     break
-                atoms.append({
+                atom = {
                     'atom_index': int(toks[idx]) - 1,
                     'nuclear_charge': float(toks[idx + 1]),
                     'center': np.array(
@@ -4449,20 +4468,20 @@ def read_aim_results(wfx_path_or_text):
                     'G': float(toks[idx + 11]),
                     'K': float(toks[idx + 12]),
                     'L': float(toks[idx + 13]),
-                    'E_virial': float(toks[idx + 14]),
-                    'V_IQA': float(toks[idx + 15]),
-                    'E_IQA': float(toks[idx + 16]),
-                    'dV_surf': float(toks[idx + 17]),
-                    'lambda_loc': float(toks[idx + 18]),
-                    'radial_error_N': float(toks[idx + 19]),
-                    'radial_error_L': float(toks[idx + 20]),
-                    'n_points': int(toks[idx + 21]),
-                    'n_unconverged_panels': int(toks[idx + 22]),
-                })
-                idx += 23
+                    'V_BIE': float(toks[idx + off]),
+                    'E_BIE': float(toks[idx + off + 1]),
+                    'dV_surf': float(toks[idx + off + 2]),
+                    'lambda_loc': float(toks[idx + off + 3]),
+                    'radial_error_N': float(toks[idx + off + 4]),
+                    'radial_error_L': float(toks[idx + off + 5]),
+                    'n_points': int(toks[idx + off + 6]),
+                    'n_unconverged_panels': int(toks[idx + off + 7]),
+                }
+                atoms.append(atom)
+                idx += row_len
             res['basins'] = {
                 'n_atoms': nat,
-                'has_iqa': has_iqa,
+                'has_bie': has_bie,
                 'errors_present': errors_present,
                 'atoms': atoms,
                 'sum_N': float(sum(a['N'] for a in atoms if math.isfinite(a['N']))),
@@ -4472,28 +4491,28 @@ def read_aim_results(wfx_path_or_text):
                 'sum_K': float(sum(a['K'] for a in atoms if math.isfinite(a['K']))),
             }
 
-    if iqa_body is not None:
-        hdr_text = iqa_body.split('<', 1)[0]
+    if bie_body is not None:
+        hdr_text = bie_body.split('<', 1)[0]
         hdr = hdr_text.split()
         if len(hdr) >= 2:
             nat_i = int(hdr[0])
             is_4c = bool(int(hdr[1]))
-            iqa_dict = {'n_atoms': nat_i, 'is_four_component': is_4c}
+            bie_dict = {'n_atoms': nat_i, 'is_four_component': is_4c}
             tag_keys = (
-                ('AIM IQA e_intra', 'e_intra', (nat_i,)),
-                ('AIM IQA e_inter_matrix', 'e_inter_matrix', (nat_i, nat_i)),
-                ('AIM IQA v_coul_matrix', 'v_coul_matrix', (nat_i, nat_i)),
-                ('AIM IQA v_xc_matrix', 'v_xc_matrix', (nat_i, nat_i)),
-                ('AIM IQA v_gaunt_matrix', 'v_gaunt_matrix', (nat_i, nat_i)),
-                ('AIM IQA v_breit_retard_matrix', 'v_breit_retard_matrix', (nat_i, nat_i)),
-                ('AIM IQA v_nuc_rep_matrix', 'v_nuc_rep_matrix', (nat_i, nat_i)),
-                ('AIM IQA 4c Delta AB', '4c_delta_ab', (nat_i, nat_i)),
+                (f'{bie_prefix} e_intra', 'e_intra', (nat_i,)),
+                (f'{bie_prefix} e_inter_matrix', 'e_inter_matrix', (nat_i, nat_i)),
+                (f'{bie_prefix} v_coul_matrix', 'v_coul_matrix', (nat_i, nat_i)),
+                (f'{bie_prefix} v_xc_matrix', 'v_xc_matrix', (nat_i, nat_i)),
+                (f'{bie_prefix} v_gaunt_matrix', 'v_gaunt_matrix', (nat_i, nat_i)),
+                (f'{bie_prefix} v_breit_retard_matrix', 'v_breit_retard_matrix', (nat_i, nat_i)),
+                (f'{bie_prefix} v_nuc_rep_matrix', 'v_nuc_rep_matrix', (nat_i, nat_i)),
+                (f'{bie_prefix} 4c Delta AB', '4c_delta_ab', (nat_i, nat_i)),
             )
             for tname, kname, shp in tag_keys:
-                sub = _extract_xml_span(iqa_body, tname)
+                sub = _extract_xml_span(bie_body, tname)
                 if sub is not None:
-                    iqa_dict[kname] = _parse_float_tokens(sub).reshape(shp)
-            a4_sub = _extract_xml_span(iqa_body, 'AIM IQA 4c Atoms')
+                    bie_dict[kname] = _parse_float_tokens(sub).reshape(shp)
+            a4_sub = _extract_xml_span(bie_body, f'{bie_prefix} 4c Atoms')
             if a4_sub is not None:
                 atoks = a4_sub.split()
                 a4_list = []
@@ -4525,12 +4544,12 @@ def read_aim_results(wfx_path_or_text):
                         'lambda_loc': float(atoks[idx + 20]),
                     })
                     idx += 21
-                iqa_dict['atoms_4c'] = a4_list
-            r4_sub = _extract_xml_span(iqa_body, 'AIM IQA 4c Report')
+                bie_dict['atoms_4c'] = a4_list
+            r4_sub = _extract_xml_span(bie_body, f'{bie_prefix} 4c Report')
             if r4_sub is not None:
                 rt = r4_sub.split()
                 if len(rt) >= 21:
-                    iqa_dict['report_4c'] = {
+                    bie_dict['report_4c'] = {
                         'xc_tier': int(rt[0]),
                         'finite_nucleus': bool(int(rt[1])),
                         'closure_verified': bool(int(rt[2])),
@@ -4553,7 +4572,7 @@ def read_aim_results(wfx_path_or_text):
                         'closure_residual_V_ee_gaunt': float(rt[19]),
                         'closure_residual_V_ee_breit_retard': float(rt[20]),
                     }
-            res['iqa'] = iqa_dict
+            res['bie'] = bie_dict
 
     if ap_body is not None:
         toks = ap_body.split()

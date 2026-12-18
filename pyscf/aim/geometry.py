@@ -147,7 +147,7 @@ class GeometryPeriodicResult:
             raise RuntimeError('No 3D crystal Bloch handle attached to this periodic geometry.')
         return self.crystal.eval_density(coords_bohr, deriv=deriv)
 
-    def verify_ws_zero_flux(self, n_grid_per_face=9):
+    def verify_ws_zero_flux(self, n_grid_per_face=None):
         if self.crystal is None:
             raise RuntimeError('No 3D crystal Bloch handle attached to this periodic geometry.')
         return self.crystal.verify_ws_zero_flux(n_grid_per_face=n_grid_per_face)
@@ -157,7 +157,9 @@ class GeometryPeriodicResult:
             raise RuntimeError('No 3D crystal Bloch handle attached to this periodic geometry.')
         return self.crystal.torus_topology()
 
-    def integrate_cell(self, n_theta=20, n_phi=40, n_rad=32, sym_mode=AIM_SYM_MAXIMAL):
+    def integrate_cell(self, n_theta=None, n_phi=None, n_rad=None, sym_mode=AIM_SYM_MAXIMAL):
+        '''See :meth:`pyscf.aim.AIMCrystal.integrate_cell`; ``n_theta``, ``n_phi`` and
+        ``n_rad`` are ignored because libaim 0.0.2 integrates adaptively.'''
         if self.crystal is None:
             raise RuntimeError('No 3D crystal Bloch handle attached to this periodic geometry.')
         return self.crystal.integrate_cell(

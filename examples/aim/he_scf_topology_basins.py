@@ -30,7 +30,7 @@ def main():
     mf = scf.RHF(mol).set(conv_tol=1e-13).run()
 
     with AIM(mf) as aim_wfn:
-        result = aim_wfn.kernel(n_theta=24, n_phi=48, n_rad=40, compute_iqa=True)
+        result = aim_wfn.kernel(compute_bie=True)
     topology = result['topology']
     basins = result['basins']
 
@@ -54,7 +54,7 @@ def main():
     print('raw sum_N (electrons):', basins['sum_N'])
     print('raw N_closure_error (electrons):', basins['N_closure_error'])
     print('raw sum_q (electrons):', basins['sum_q'])
-    print('IQA available:', basins['iqa_available'])
+    print('BIE available:', basins['bie_available'])
     for atom in basins['atoms']:
         print(
             'basin:',
