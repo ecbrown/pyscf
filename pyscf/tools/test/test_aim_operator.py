@@ -181,7 +181,7 @@ class KnownValues(unittest.TestCase):
         self.assertEqual(rec_b['hamiltonian'], '4C-DCB')
         # the record has no flag for the gauge term of Breit: nothing is claimed
         self.assertIsNone(rec_b['integral_classes'])
-        self.assertIsNone(rec_b['small_small_model'])
+        self.assertEqual(rec_b['small_small_model'], 'NONE')  # a fact of the energy, kept for Breit too
         self.assertTrue(rec_b['notes'])
         self._check_manifest_closes(mf_b, rec_b)
         h5_path = self.path('dcb.aimh5')
@@ -305,6 +305,43 @@ class KnownValues(unittest.TestCase):
         wfx_format.write_wfx(wfx_point, mol_p, mf_p.mo_coeff, mo_occ=mf_p.mo_occ, energy_tot=mf_p.e_tot)
         with open(wfx_point, encoding='utf-8') as fh:
             self.assertNotIn('Nuclear Charge Distribution', fh.read())
+
+    def test_breit_without_ssss_keeps_the_small_small_model(self):
+        mf = _dhf(self.mol, with_breit=True, with_ssss=False)
+        rec = aim_operator.scf_operator_record(mf)
+        self.assertEqual(rec['hamiltonian'], '4C-DCB-NOSSSS')
+        self.assertIsNone(rec['integral_classes'])  # no flag for the gauge term
+        self.assertEqual(rec['small_small_model'], 'LVCORR_MULLIKEN')
+        self.assertAlmostEqual(rec['small_small_model_energy'], mf.scf_summary['e_coul_ss'], places=12)
+        terms = self._check_manifest_closes(mf, rec)
+        self.assertAlmostEqual(terms['small_small_model'], mf.scf_summary['e_coul_ss'], places=12)
+
+    def test_smeared_scf_has_no_determinant_pair_density(self):
+        mol = _h2(basis='6-31g')
+        mf = scf.addons.smearing_(scf.RHF(mol), sigma=0.01, method='fermi')
+        mf.kernel()
+        rec = aim_operator.scf_operator_record(mf)
+        self.assertTrue(rec['notes'])
+        self._check_manifest_closes(mf, rec)
+        h5_path = self.path('smeared.aimh5')
+        aimh5_format.write_aimh5(h5_path, mf)
+        with h5py.File(h5_path, 'r') as hf:
+            self.assertEqual(int(hf['system/pair_density_unavailable'][()]), 1)
+
+    def test_scalar_gaussian_nucleus_survives_the_object_route(self):
+        mol = gto.M(atom='He 0 0 0', unit='Bohr', basis='6-31g', verbose=0, nucmod='G')
+        mf = scf.RHF(mol).run()
+        wfx_path = self.path('gnuc_object.wfx')
+        wfx_format.write_wfx(wfx_path, mf)
+        with open(wfx_path, encoding='utf-8') as fh:
+            text = fh.read()
+        self.assertIn('GAUSSIAN', text.split('<Nuclear Charge Distribution>')[1].split('</Nuclear')[0])
+        self.assertIn('<Nuclear Gaussian Exponents>', text)
+        # and back to AIM-H5
+        h5_path = self.path('gnuc_object_back.aimh5')
+        aimh5_format.wfx_to_aimh5(wfx_path, h5_path)
+        with h5py.File(h5_path, 'r') as hf:
+            self.assertEqual(aimh5_format._decode_str(hf['geometry/nuclear_charge_model'][()]), 'GAUSSIAN')
 
     def test_scalar_manifest_df_dispersion_and_ecp(self):
         mol = _h2(basis='6-31g')

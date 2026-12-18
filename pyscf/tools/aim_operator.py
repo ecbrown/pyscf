@@ -88,6 +88,13 @@ def _is_dhf(mf):
     return isinstance(mf, dhf.DHF)
 
 
+def is_smeared(mf):
+    '''True for an SCF with fractional occupations from smearing (``scf.addons.smearing_``): its
+    density is a mixture, not a determinant, so it determines no pair density.  The manifest is
+    unaffected (``e_tot`` is the energy of that density; the entropy term is in ``e_free``).'''
+    return bool(getattr(mf, 'sigma', 0.0)) and bool(getattr(mf, 'smearing_method', None))
+
+
 # ---------------------------------------------------------------------------
 # Constants fixed at SCF time
 # ---------------------------------------------------------------------------
@@ -275,9 +282,15 @@ def native_energy_terms(mf):
     warning that names the unaccounted energy.
     '''
     summary = mf.scf_summary
-    for key in ('e1', 'e2', 'nuc'):
+    for key in ('e1', 'e2'):
         if key not in summary:
             return None
+    if 'nuc' not in summary:
+        # a smeared SCF keeps no 'nuc' in its summary: its nuclear repulsion is the one of the
+        # molecule (the closure check below still decides whether the manifest is written)
+        if not is_smeared(mf):
+            return None
+        summary = dict(summary, nuc=float(mf.energy_nuc()))
     if getattr(mf, 'e_tot', None) is None or not getattr(mf, 'converged', False):
         return None
     e_tot = float(mf.e_tot)
@@ -394,18 +407,23 @@ def scf_operator_record(mf):
         rec['c_light'] = scf_light_speed(mf)
         rec['hamiltonian'] = dhf_hamiltonian_label(mf)
         cls = dhf_integral_classes(mf)
+        # the small-small model is a property of the energy, whatever the class flags can express
+        model, energy, charges = dhf_small_small_model(mf)
+        rec['small_small_model'] = model
+        rec['small_small_model_energy'] = energy
+        rec['small_component_charges'] = charges
         if cls['breit']:
             rec['notes'].append(
                 'Breit SCF: the integral-class record has no flag for the gauge term (GT is the Gaunt term '
-                'alone), so no class record, small-small model or charges are written; 4C-DCB labels the operator')
+                'alone), so no class record is written; 4C-DCB labels the operator')
         else:
             rec['integral_classes'] = (cls['ll'], cls['sl'], cls['ss'], 1 if cls['gaunt'] else 0)
-            model, energy, charges = dhf_small_small_model(mf)
-            rec['small_small_model'] = model
-            rec['small_small_model_energy'] = energy
-            rec['small_component_charges'] = charges
     rec['two_electron_approximation'] = two_electron_approximation(mf)
     rec['native_energy_terms'] = native_energy_terms(mf)
+    if is_smeared(mf):
+        rec['notes'].append(
+            'smearing: fractional occupations, a mixture without a determinant pair density; '
+            'e_tot is the energy of that density, e_free and e_zero are not exported')
     return rec
 
 

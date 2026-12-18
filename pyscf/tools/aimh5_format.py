@@ -1151,6 +1151,14 @@ def aimh5_to_wfx(h5_path, wfx_path, mol_id=None):
 
         operator_record = aim_operator.record_from_h5(sys_g, _decode_str)
         lines.extend(aim_operator.top_level_lines(operator_record))
+        if not is_4c and 'nuclear_charge_model' in geom and \
+                _decode_str(geom['nuclear_charge_model'][()]).upper() == 'GAUSSIAN':
+            # an absent tag means point nuclei; a spinor block carries its own tag
+            w('<Nuclear Charge Distribution>')
+            w(' GAUSSIAN')
+            w('</Nuclear Charge Distribution>')
+            if 'nuclear_gaussian_exponents' in geom:
+                _emit_reals('Nuclear Gaussian Exponents', geom['nuclear_gaussian_exponents'][:])
 
         if 'state_ensemble' in rdm:
             gens = rdm['state_ensemble']
@@ -2829,7 +2837,7 @@ def write_aimh5(
                 energy_tot=e_tot,
                 model_str=model_str,
                 title_str=title or f'PySCF {model_str}',
-                pair_density_unavailable=bool(is_dft),
+                pair_density_unavailable=bool(is_dft) or aim_operator.is_smeared(obj),
                 mf_integrals=obj if include_integrals else None,
                 include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
                 operator_record=scf_record,
@@ -2858,7 +2866,7 @@ def write_aimh5(
                 energy_tot=e_tot,
                 model_str=model_str,
                 title_str=title or f'PySCF {model_str}',
-                pair_density_unavailable=False,
+                pair_density_unavailable=aim_operator.is_smeared(obj),
                 mf_integrals=obj if include_integrals else None,
                 include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
                 operator_record=scf_record,
@@ -2875,7 +2883,7 @@ def write_aimh5(
             energy_tot=e_tot,
             model_str=model_str,
             title_str=title or f'PySCF {model_str}',
-            pair_density_unavailable=bool(is_dft),
+            pair_density_unavailable=bool(is_dft) or aim_operator.is_smeared(obj),
             mf_integrals=obj if include_integrals else None,
             include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
             operator_record=scf_record,
