@@ -16,7 +16,17 @@ find_package(Threads REQUIRED)
 find_package(LAPACK QUIET)
 find_package(HDF5 QUIET COMPONENTS C)
 
-add_library(aim SHARED aim.c aim_host_basins.c)
+set(AIM_AMALGAMATION_DIR "" CACHE PATH "Directory containing an external hosted AIM C17 source and header")
+set(_aim_source_dir "${CMAKE_CURRENT_SOURCE_DIR}")
+if(AIM_AMALGAMATION_DIR)
+  set(_aim_source_dir "${AIM_AMALGAMATION_DIR}")
+  if(NOT EXISTS "${_aim_source_dir}/aim.c" OR NOT EXISTS "${_aim_source_dir}/aim.h")
+    message(FATAL_ERROR "AIM_AMALGAMATION_DIR must contain aim.c and aim.h")
+  endif()
+endif()
+
+set(CMAKE_INCLUDE_CURRENT_DIR OFF)
+add_library(aim SHARED "${_aim_source_dir}/aim.c" aim_host_basins.c)
 
 set_target_properties(aim PROPERTIES
   C_STANDARD 17
@@ -24,10 +34,10 @@ set_target_properties(aim PROPERTIES
   C_EXTENSIONS OFF
   LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR})
 
-target_include_directories(aim PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(aim BEFORE PUBLIC "${_aim_source_dir}")
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|IntelLLVM")
-  target_compile_options(aim PRIVATE -Werror=vla)
+  target_compile_options(aim PRIVATE -Werror=vla -Werror -ffp-contract=off)
 endif()
 
 set(AIM_LINK_LIBS ${BLAS_LIBRARIES} ${OPENMP_C_PROPERTIES} Threads::Threads)
@@ -45,6 +55,38 @@ else()
   unset(CMAKE_REQUIRED_LIBRARIES)
   if(AIM_BLAS_HAS_DSYEV)
     target_compile_definitions(aim PRIVATE AIM_HAVE_SYSTEM_BLAS_LAPACK=1)
+  endif()
+endif()
+
+if(LAPACK_FOUND AND "${BLAS_LIBRARIES}" MATCHES "libmkl_(intel|gf)_(lp64|ilp64)")
+  set(_aim_mkl_int "${CMAKE_MATCH_2}")
+  find_path(AIM_MKL_CBLAS_INCLUDE_DIR mkl_cblas.h
+    HINTS "$ENV{MKLROOT}" /opt/intel/oneapi/mkl/latest PATH_SUFFIXES include)
+  if(AIM_MKL_CBLAS_INCLUDE_DIR)
+    include(CheckCSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_INCLUDES "${AIM_MKL_CBLAS_INCLUDE_DIR}")
+    set(CMAKE_REQUIRED_LIBRARIES ${AIM_LINK_LIBS})
+    if(_aim_mkl_int STREQUAL "ilp64")
+      set(CMAKE_REQUIRED_DEFINITIONS -DMKL_ILP64)
+    endif()
+    unset(AIM_PYSCF_HAS_MKL_BATCH CACHE)
+    check_c_source_compiles("#include <mkl_cblas.h>
+      int main(void) {
+        cblas_dgemm_batch(CblasRowMajor, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        return 0;
+      }" AIM_PYSCF_HAS_MKL_BATCH)
+    cmake_pop_check_state()
+    if(AIM_PYSCF_HAS_MKL_BATCH)
+      target_include_directories(aim SYSTEM PRIVATE "${AIM_MKL_CBLAS_INCLUDE_DIR}")
+      target_compile_definitions(aim PRIVATE AIM_HAVE_MKL=1 AIM_HAVE_CBLAS_DGEMM_BATCH=1)
+      if(_aim_mkl_int STREQUAL "ilp64")
+        target_compile_definitions(aim PRIVATE MKL_ILP64 AIM_BLAS_ILP64=1)
+      else()
+        target_compile_definitions(aim PRIVATE AIM_BLAS_LP64=1)
+      endif()
+    endif()
   endif()
 endif()
 
