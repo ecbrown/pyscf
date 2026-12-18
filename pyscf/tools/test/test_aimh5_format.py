@@ -70,20 +70,21 @@ class KnownValues(unittest.TestCase):
                 for grp in aimh5_format.AIMH5_CANONICAL_GROUPS:
                     self.assertIn(grp, hf)
 
-                g1e = hf['integrals/one_electron']
-                self.assertEqual(g1e['basis_space'][()].decode().rstrip('\x00 '), 'contracted_ao')
+                g_int = hf['integrals']
+                g1e = g_int['one_electron']
+                self.assertEqual(g_int['basis_space'][()].decode().rstrip('\x00 '), 'contracted_ao')
                 np.testing.assert_allclose(g1e['overlap'][:], mol.intor('int1e_ovlp'), atol=1e-12)
                 np.testing.assert_allclose(g1e['kinetic'][:], mol.intor('int1e_kin'), atol=1e-12)
                 np.testing.assert_allclose(g1e['nuclear_attraction'][:], mol.intor('int1e_nuc'), atol=1e-12)
                 np.testing.assert_allclose(g1e['core_hamiltonian'][:], mf.get_hcore(), atol=1e-12)
-                self.assertAlmostEqual(float(g1e['core_energy_hartree'][()]), mol.energy_nuc(), places=12)
+                self.assertAlmostEqual(float(g_int['core_energy_hartree'][()]), mol.energy_nuc(), places=12)
                 self.assertIn('two_electron', hf['integrals'])
 
             aimh5_format.aimh5_to_wfx(h5_path, wfx_path)
             parsed = wfx_format.read_wfx(wfx_path)
             self.assertEqual(parsed['n_nuclei'], 2)
             self.assertEqual(parsed['n_occ_mo'], 1)
-            self.assertAlmostEqual(parsed['energy'], mf.e_tot, places=8)
+            self.assertAlmostEqual(parsed['energy_tot'], mf.e_tot, places=8)
 
             aimh5_format.wfx_to_aimh5(wfx_path, h5_rt)
             res = aimh5_format.read_aimh5_results(h5_rt)
@@ -165,7 +166,7 @@ class KnownValues(unittest.TestCase):
             aimh5_format.aimh5_to_wfx(h5_kr, wfx_kr)
             p_kr = wfx_format.read_wfx(wfx_kr)
             self.assertTrue(p_kr['is_four_component'])
-            self.assertIsNotNone(p_kr['relativistic'].get('kramers_active_2rdm'))
+            self.assertIsNotNone(p_kr['relativistic_spinor'].get('spinor_active_2rdms'))
 
     def test_4c_h2_zero_weight_root_survives_selected_state_roundtrip(self):
         mol = gto.M(atom='H 0 0 -0.7; H 0 0 0.7', unit='Bohr', basis='sto-3g', verbose=0)
@@ -228,8 +229,9 @@ class KnownValues(unittest.TestCase):
 
             aim_bin = _find_aim_cli()
             if aim_bin is not None:
-                subprocess.run([aim_bin, 'verify', f'{bundle}#he'], check=True)
-                subprocess.run([aim_bin, 'verify', f'{bundle}#h2'], check=True)
+                # an exporter file has no /aim results yet: inspect it, verify the output of aim run
+                subprocess.run([aim_bin, 'inspect', f'{bundle}#he'], check=True)
+                subprocess.run([aim_bin, 'inspect', f'{bundle}#h2'], check=True)
 
                 in_h5 = Path(tmp) / 'he_in.h5'
                 out_h5 = Path(tmp) / 'he_out.h5'

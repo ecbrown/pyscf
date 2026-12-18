@@ -1737,6 +1737,9 @@ def read_wfx(filename):
         data['lr_rdms'] = None
 
     data['relativistic_spinor'] = _parse_relativistic_spinor_sections(sections, nprim)
+    rel_ham = data['relativistic_spinor']
+    data['is_four_component'] = bool(rel_ham is not None and (
+        int(rel_ham.get('n_prim_S', 0)) > 0 or str(rel_ham.get('hamiltonian', '')).upper().startswith('4C')))
     data['aim_results'] = read_aim_results(content)
 
     data['rdm_archive'] = _parse_generic_rdm_archive(sections)
@@ -3942,6 +3945,20 @@ def verify_wfx_spinor_orthonormality(data_or_filename, atol=1e-12, raise_on_erro
     return {'passed': passed, 'max_abs_err_spinor': max_err, 's_spinor': S_sp}
 
 
+def _krgasscf_root_converged(mc, root):
+    '''A root is converged when the macro iterations of ``mc`` converged and, where its FCI solver
+    reports one, the solver converged that root.'''
+    if not bool(getattr(mc, 'converged', False)):
+        return False
+    solver_flag = getattr(getattr(mc, 'fcisolver', None), 'converged', None)
+    if solver_flag is None:
+        return True
+    flags = np.asarray(solver_flag)
+    if flags.ndim == 0:
+        return bool(flags)
+    return bool(flags[root]) if flags.size > root else bool(np.all(flags))
+
+
 def export_krgasscf_wfx(
     filename,
     mc,
@@ -3949,14 +3966,23 @@ def export_krgasscf_wfx(
     ext_fields=None,
     title=None,
     picture_change=True,
+    state=None,
 ):
     r'''Export a converged ``KRGASSCF`` / ``KRRASSCF`` / ``KRCASSCF`` / ``KUGASSCF``
     wavefunction, scalar Kramers natural orbitals, quaternion spinors, unrelaxed
     & Z-vector orbital-relaxed spinor 1-RDMs, transition spinor 1-RDMs, state
     interaction elements, and X2C picture-change metadata to ``PGA-WFX-2.0``,
     verifying both scalar NO and relativistic spinor orthonormality to ``< 1e-13``.
+
+    The primary orbitals and occupations are the natural orbitals of one root,
+    the zero-based ``state`` (root 0 when it is not given); that root is the
+    state marked as selected in the catalog and its energy is the file's energy.
+    The other roots keep their records and RDM blocks.
     '''
     mol = mc.mol
+    selected_root = 0 if state is None else int(state)
+    if selected_root < 0 or selected_root >= int(mc.nroots):
+        raise IndexError(f'state root index {selected_root} is outside [0, {int(mc.nroots)})')
     if props is None:
         props = mc.compute_properties_and_si(picture_change=picture_change)
     if ext_fields is None:
@@ -3966,12 +3992,19 @@ def export_krgasscf_wfx(
 
     unrel_list = [props['unrelaxed_rdms'][i] for i in range(mc.nroots)]
     rel_list = [props['relaxed_rdms'][i] for i in range(mc.nroots)]
-    C_NO, occ_no, scalar_unrel = _build_scalar_natural_orbitals_from_spinors(
-        mol, unf['ua_L'], unf['ub_L'], unrel_list
+    # the natural orbitals are those of the selected root (the first density of the list)
+    root_order = [selected_root] + [i for i in range(mc.nroots) if i != selected_root]
+    C_NO, occ_no, scalar_unrel_ordered = _build_scalar_natural_orbitals_from_spinors(
+        mol, unf['ua_L'], unf['ub_L'], [unrel_list[i] for i in root_order]
     )
-    _, _, scalar_rel = _build_scalar_natural_orbitals_from_spinors(
-        mol, unf['ua_L'], unf['ub_L'], rel_list
+    _, _, scalar_rel_ordered = _build_scalar_natural_orbitals_from_spinors(
+        mol, unf['ua_L'], unf['ub_L'], [rel_list[i] for i in root_order]
     )
+    scalar_unrel = [None] * mc.nroots
+    scalar_rel = [None] * mc.nroots
+    for position, root in enumerate(root_order):
+        scalar_unrel[root] = scalar_unrel_ordered[position]
+        scalar_rel[root] = scalar_rel_ordered[position]
 
     # State ensemble metadata (mult = 2*S_approx + 1 from Kramers pseudospin, or 2 for odd N_e)
     s2_arr = getattr(mc, 'state_kramers_s2', np.zeros(mc.nroots))
@@ -4006,9 +4039,9 @@ def export_krgasscf_wfx(
             'has_energy': True,
             'label': f'{mc.kramers_mode}_Root_{i + 1}',
             'solved': True,
-            'converged': bool(getattr(mc, 'converged', False)),
-            'selected': i == 0,
-            'data_status': None if bool(getattr(mc, 'converged', False)) else 'PySCF reports nonconvergence',
+            'converged': _krgasscf_root_converged(mc, i),
+            'selected': i == selected_root,
+            'data_status': None if _krgasscf_root_converged(mc, i) else 'PySCF reports nonconvergence',
         })
         scalar_state_rdms.append({
             'state_idx': i + 1,
@@ -4037,8 +4070,8 @@ def export_krgasscf_wfx(
                 'rdm': props['mag_aligned_relaxed_rdms'][i],
             })
 
-    # Compute exact relativistic density invariants for ground state (State 1)
-    D0 = props['unrelaxed_rdms'][0]
+    # Compute exact relativistic density invariants for the selected state
+    D0 = props['unrelaxed_rdms'][selected_root]
     S_L = compute_raw_primitive_overlap(
         mol.atom_coords(), unf['prim_centers_L'], unf['prim_types_L'], unf['prim_exps_L']
     )
@@ -4192,7 +4225,7 @@ def export_krgasscf_wfx(
             f'({mc.nelecas}e,{mc.nact_pairs}kp,N_GAS={mc.n_gas}) Spinor WFX'
         )
     model_str = f'{mc.hamiltonian_label}-{mc.__class__.__name__}'
-    mult_gs = int(state_ensemble[0]['mult'])
+    mult_gs = int(state_ensemble[selected_root]['mult'])
 
     if filename is not None:
         write_wfx(
@@ -4200,7 +4233,7 @@ def export_krgasscf_wfx(
             mol=mol,
             mo_coeff=C_NO,
             mo_occ=occ_no,
-            energy_tot=float(mc.e_states[0]),
+            energy_tot=float(mc.e_states[selected_root]),
             mult=mult_gs,
             title=title,
             model=model_str,

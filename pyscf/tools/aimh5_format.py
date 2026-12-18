@@ -1726,21 +1726,27 @@ def _root_metadata(
             except (AttributeError, KeyError, TypeError, ValueError):
                 symmetry = None
 
-    status_owner = calculation if calculation is not None else solver
-    convergence = getattr(status_owner, 'converged', None)
-    if convergence is None:
-        convergence = getattr(root_solver, 'converged', None)
-    if convergence is None:
+    # Converged means every flag the objects report says so: the macro iterations of the
+    # calculation (CASSCF orbital optimization, KRGASSCF) and the CI solver of this root.
+    def _flag(owner):
+        value = getattr(owner, 'converged', None) if owner is not None else None
+        if value is None:
+            return None
+        values = np.asarray(value)
+        if values.ndim > 0:
+            if values.size > int(root_index):
+                return bool(values[int(root_index)])
+            if values.size > int(local_root):
+                return bool(values[int(local_root)])
+            return bool(np.all(values))
+        return bool(values)
+
+    flags = [f for f in (_flag(calculation), _flag(solver), _flag(root_solver)) if f is not None]
+    if not flags:
         converged = False
         data_status = 'Convergence status was not reported by PySCF'
     else:
-        convergence_values = np.asarray(convergence)
-        if convergence_values.ndim > 0:
-            if convergence_values.size > int(root_index):
-                convergence = convergence_values[int(root_index)]
-            elif convergence_values.size > int(local_root):
-                convergence = convergence_values[int(local_root)]
-        converged = bool(convergence)
+        converged = all(flags)
         data_status = None if converged else 'PySCF reports that this state did not converge'
 
     if weight is None:
@@ -2422,6 +2428,8 @@ def write_aimh5(
         is_sa = isinstance(obj.ci, (list, tuple)) and hasattr(obj, 'weights')
         nroots = len(obj.ci) if isinstance(obj.ci, (list, tuple)) else 1
         selected_root = _selected_root_index(state, nroots)
+        if selected_root is None and nroots == 1 and not is_sa:
+            selected_root = 0  # the only state: nothing else the density could be
         if is_sa:
             if hasattr(obj.fcisolver, 'states_make_rdm12'):
                 dm1_list, dm2_list = obj.fcisolver.states_make_rdm12(obj.ci, ncas, obj.nelecas)
@@ -2485,17 +2493,23 @@ def write_aimh5(
                 rdm1_root = np.asarray(dm1_list[root_idx], dtype=np.float64)
                 rdm2_root = np.asarray(dm2_list[root_idx], dtype=np.float64)
                 energy_root = float(obj.e_states[root_idx]) if hasattr(obj, 'e_states') else float(e_tot)
-                mix_weight = None
+                mix_weight = float(raw_weights[root_idx])  # the state-average weight, a zero included
             else:
-                rdm1_root = np.asarray(rdm1_act, dtype=np.float64)
-                rdm2_root = np.asarray(rdm2_act, dtype=np.float64)
+                if isinstance(obj.ci, (list, tuple)):
+                    # independent roots: each root has its own RDMs (no ensemble, no weight)
+                    rdm1_root, rdm2_root = obj.fcisolver.make_rdm12(obj.ci[root_idx], ncas, obj.nelecas)
+                    rdm1_root = np.asarray(rdm1_root, dtype=np.float64)
+                    rdm2_root = np.asarray(rdm2_root, dtype=np.float64)
+                else:
+                    rdm1_root = np.asarray(rdm1_act, dtype=np.float64)
+                    rdm2_root = np.asarray(rdm2_act, dtype=np.float64)
                 e_states = np.asarray(getattr(obj, 'e_states', []))
                 energy_root = (
                     float(e_states[root_idx])
                     if e_states.ndim > 0 and e_states.size > root_idx
                     else float(getattr(obj, 'e_tot', e_tot))
                 )
-                mix_weight = 1.0
+                mix_weight = None
             rdm1_root = 0.5 * (rdm1_root + rdm1_root.T)
             D_root = np.zeros((nmo, nmo), dtype=np.float64)
             if ncore > 0:
@@ -2510,7 +2524,7 @@ def write_aimh5(
             state_meta = _root_metadata(
                 mol, obj.fcisolver, root_idx, state_index=local_idx,
                 weight=mix_weight, energy=energy_root,
-                default_mult=max(1, abs(int(mol.spin)) + 1),
+                default_mult=max(1, abs(int(mol.spin)) + 1), calculation=obj,
             )
             state_meta['selected'] = selected_root is not None and root_idx == selected_root
             state_ensemble.append(state_meta)
@@ -2567,7 +2581,7 @@ def write_aimh5(
         else:
             _selected_root_index(state, 1)
             root_indices = [0]
-            selected_root = 0 if state is not None else None
+            selected_root = 0  # a single-root solver: its state is the only one
             raw_weights = None
             rdm1_act, rdm2_act = obj.make_rdm12(ci_all, nmo, mol.nelec)
             e_tot = float(e_raw)
@@ -2933,6 +2947,7 @@ def _write_4c_object_to_aimh5(
                 state_meta['label'] = f'{obj.kramers_mode}_{state_meta["label"]}'
             state_ensemble.append(state_meta)
         if selected_root is None:
+            _, normalized_weights = _validated_ensemble_weights(obj.weights, len(k1_blocks))
             sp_occ = sum(
                 normalized_weights[r_idx] * np.real(np.diag(block['rdm']))
                 for r_idx, block in enumerate(k1_blocks)
