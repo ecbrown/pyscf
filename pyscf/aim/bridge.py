@@ -34,6 +34,7 @@ from pyscf import lib
 from pyscf import scf
 from pyscf import mcscf
 from pyscf import fci
+from pyscf.tools import aim_operator
 from pyscf.tools import aimh5_format
 from pyscf.tools import wfx_format
 
@@ -315,6 +316,8 @@ def _bind_libaim(dll):
     # 8. Basin + BIE integration
     dll.aim_wfn_xc_info.argtypes = [c_void_p, _p_i32, _p_f64, _p_f64]
     dll.aim_wfn_xc_info.restype = c_int32
+    dll.aim_wfn_set_xc_metadata.argtypes = [c_void_p, c_int32, c_double, c_double]
+    dll.aim_wfn_set_xc_metadata.restype = c_int32
 
     # host adapter (lib/aim/aim_host_basins.c): every atom integrated by itself
     # with tol_E = 3e-4, keeping each basin's convergence report.  Arguments:
@@ -1198,6 +1201,15 @@ class AIM:
             self._init_from_fci(fci_obj, ref_obj, state, use_2rdm, restore_ecp_edf, edf_primitives)
             return
 
+        if aimh5_format._is_ccsd_like(obj) or aimh5_format._is_mp2_like(obj):
+            # Such an object has mo_coeff of its reference: building the handle from them would
+            # analyse the SCF determinant under the name of the correlated method.
+            raise NotImplementedError(
+                f'AIM({type(obj).__name__}): the in-process bridge has no correlated natural-orbital '
+                'handle for MP2 or CCSD, and refuses to analyse their reference determinant under their '
+                'name. Export with write_aimh5(obj) (natural orbitals of the correlated 1-RDM, pair '
+                'density marked unavailable), or pass the reference SCF object for a determinant analysis.')
+
         if isinstance(obj, KRGASSCF):
             self._init_from_krgasscf(obj, state, use_2rdm, restore_ecp_edf, edf_primitives)
             return
@@ -1560,6 +1572,21 @@ class AIM:
             'nuclear_charges_override': atomic_Z,
         }
 
+    def _scf_export_extras(self, mf):
+        '''Keywords of ``write_wfx`` that describe the SCF operator: the native-operator record and,
+        for a Kohn-Sham state, the unavailable pair density.  The libaim handle of a Kohn-Sham
+        determinant is also marked, so that no BIE is computed from the determinant under the energy
+        of a functional.'''
+        extras = {'operator_record': aim_operator.scf_operator_record(mf)}
+        if aim_operator._is_ks(mf):
+            extras['pair_density_unavailable'] = True
+            extras['xc_tier'] = AIM_XC_UNAVAILABLE
+            dll = _require_libaim()
+            rc = int(dll.aim_wfn_set_xc_metadata(self._ptr, AIM_XC_UNAVAILABLE, float('nan'), 0.0))
+            if rc != AIM_OK:
+                raise RuntimeError(f'aim_wfn_set_xc_metadata failed, {_status_text(rc)}')
+        return extras
+
     def _init_from_scf(self, mf, use_2rdm, restore_ecp_edf, edf_primitives):
         mol = mf.mol
         self.mol = mol
@@ -1640,6 +1667,7 @@ class AIM:
                 'model': mf.__class__.__name__.upper(),
                 'edf_primitives': edf,
                 'nuclear_charges_override': atomic_Z,
+                **self._scf_export_extras(mf),
             }
             return
 
@@ -1678,6 +1706,7 @@ class AIM:
                 },
                 'edf_primitives': edf,
                 'nuclear_charges_override': atomic_Z,
+                **self._scf_export_extras(mf),
             }
             return
 
@@ -1702,6 +1731,7 @@ class AIM:
             'model': mf.__class__.__name__.upper(),
             'edf_primitives': edf,
             'nuclear_charges_override': atomic_Z,
+            **self._scf_export_extras(mf),
         }
 
     # -----------------------------------------------------------------------
@@ -2077,6 +2107,18 @@ class AIM:
             if title is not None:
                 kw['title'] = title
             return wfx_format.write_wfx(path, **kw)
+
+        if self._pyscf_source is not None and self.mol is not None:
+            source_items = self._pyscf_source if isinstance(self._pyscf_source, tuple) else (self._pyscf_source,)
+            is_four_component = any(
+                isinstance(item, scf.dhf.DHF) or
+                str(getattr(item, 'basis_kind', '')).lower() == '4c'
+                for item in source_items if item is not None
+            )
+            if is_four_component and len(source_items) == 1:
+                # libaim writes the channel rows of its handle, not the spinor file: write the
+                # four-component state itself, with its operator, state catalog and RDM archive
+                return wfx_format.write_wfx(path, source_items[0], state=self.state, title=title)
 
         dll = _require_libaim()
         rc = int(dll.aim_wfn_write_wfx3(self._ptr, path.encode('utf-8')))
