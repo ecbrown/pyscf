@@ -2046,6 +2046,15 @@ class AIM:
         rc = int(dll.aim_wfn_write_wfx3(self._ptr, path.encode('utf-8')))
         if rc != AIM_OK:
             raise RuntimeError(f'aim_wfn_write_wfx3({path!r}) failed ({rc})')
+        if self._pyscf_source is not None and self.mol is not None:
+            source_items = self._pyscf_source if isinstance(self._pyscf_source, tuple) else (self._pyscf_source,)
+            is_four_component = any(
+                isinstance(item, scf.dhf.DHF) or
+                str(getattr(item, 'basis_kind', '')).lower() == '4c'
+                for item in source_items if item is not None
+            )
+            if not is_four_component:
+                wfx_format.append_contracted_shell_archive(path, self.mol)
         return path
 
     def export_h5(self, filename, mol_id=None, title=None, include_integrals=True, include_2e=False):

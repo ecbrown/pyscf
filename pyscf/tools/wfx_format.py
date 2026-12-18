@@ -19,6 +19,7 @@ Multi-Spin State-Interaction, External-Field, and Linear-Response Interchange.
 '''
 
 from functools import reduce
+import io
 import math
 import os
 import re
@@ -132,6 +133,75 @@ def _pyscf_cart_powers(l):
 
 def _pyscf_cart_type_codes(l):
     return [lxyz_to_keith_type(*p) for p in _pyscf_cart_powers(l)]
+
+
+def contracted_shell_archive_from_mol(mol):
+    r'''Return PySCF's effective scalar Gaussian shell scheme in AO order.
+
+    Each returned record is one contraction vector. General contractions from a
+    single libcint shell share ``group_index`` and are emitted in PySCF's
+    contraction-major order, matching the AO block order used by
+    :func:`unfold_mo_to_raw_primitives`.
+
+    The coefficient vectors come from ``mol.bas_ctr_coeff``: PySCF removes the
+    primitive radial normalization applied internally by libcint, so these
+    coefficients multiply radially normalized primitive Gaussians. Any
+    contraction normalization remains in the coefficients. Consequently the
+    archive records ``coefficients_are_normalized = 1``. The required unrolled
+    MO arrays retain their existing unnormalized-primitive expansion and are
+    not changed by this archive.
+
+    Returns ``None`` when a source shell has nonzero relativistic kappa, which
+    is not represented by the scalar archive record format.
+    '''
+    if not hasattr(mol, 'nbas') or int(mol.nbas) <= 0:
+        return None
+
+    center_index = []
+    angular_momentum = []
+    is_cartesian = []
+    group_index = []
+    coeffs_are_normalized = []
+    primitive_offsets = [0]
+    exponents = []
+    contraction_coefficients = []
+    cart = int(bool(getattr(mol, 'cart', False)))
+
+    for ib in range(int(mol.nbas)):
+        l = int(mol.bas_angular(ib))
+        if l < 0 or (hasattr(mol, 'bas_kappa') and int(mol.bas_kappa(ib)) != 0):
+            return None
+        nprim = int(mol.bas_nprim(ib))
+        nctr = int(mol.bas_nctr(ib))
+        center = int(mol.bas_atom(ib))
+        shell_exps = np.asarray(mol.bas_exp(ib), dtype=np.float64).reshape(-1)
+        shell_coeffs = np.asarray(mol.bas_ctr_coeff(ib), dtype=np.float64)
+        if shell_exps.size != nprim or shell_coeffs.shape != (nprim, nctr):
+            raise ValueError(f'Inconsistent PySCF shell data for basis shell {ib}')
+
+        for ic in range(nctr):
+            center_index.append(center)
+            angular_momentum.append(l)
+            is_cartesian.append(cart)
+            group_index.append(ib)
+            coeffs_are_normalized.append(1)
+            exponents.extend(shell_exps)
+            contraction_coefficients.extend(shell_coeffs[:, ic])
+            primitive_offsets.append(len(exponents))
+
+    n_shell_records = len(angular_momentum)
+    return {
+        'n_shell_records': n_shell_records,
+        'n_primitives': len(exponents),
+        'center_index': np.asarray(center_index, dtype=np.int32),
+        'angular_momentum': np.asarray(angular_momentum, dtype=np.int32),
+        'is_cartesian': np.asarray(is_cartesian, dtype=np.int32),
+        'group_index': np.asarray(group_index, dtype=np.int32),
+        'coefficients_are_normalized': np.asarray(coeffs_are_normalized, dtype=np.int32),
+        'primitive_offsets': np.asarray(primitive_offsets, dtype=np.int32),
+        'exponents': np.asarray(exponents, dtype=np.float64),
+        'contraction_coefficients': np.asarray(contraction_coefficients, dtype=np.float64),
+    }
 
 
 def unfold_mo_to_raw_primitives(mol, mo_coeff, merge_duplicates=True):
@@ -404,6 +474,62 @@ def _write_matrix_lines(fout, mat, per_line=5, fmt='%24.16E'):
         fout.write(' ' + ' '.join(fmt % float(v) for v in chunk) + '\n')
 
 
+def _write_contracted_shell_archive(fout, archive, tag_prefix='AIM Basis Shell'):
+    if archive is None or int(archive.get('n_shell_records', 0)) <= 0:
+        return
+    n_records = int(archive['n_shell_records'])
+    offsets = np.asarray(archive['primitive_offsets'], dtype=np.int64).reshape(-1)
+    n_primitives = int(archive['n_primitives'])
+    if offsets.size != n_records + 1 or offsets[0] != 0 or offsets[-1] != n_primitives:
+        raise ValueError('Invalid contracted-shell archive offsets')
+    counts = np.diff(offsets)
+    records = np.column_stack((
+        np.asarray(archive['center_index'], dtype=np.int64) + 1,
+        np.asarray(archive['angular_momentum'], dtype=np.int64),
+        np.asarray(archive['is_cartesian'], dtype=np.int64),
+        np.asarray(archive['group_index'], dtype=np.int64),
+        np.asarray(archive['coefficients_are_normalized'], dtype=np.int64),
+        counts,
+    ))
+    if records.shape != (n_records, 6):
+        raise ValueError('Invalid contracted-shell archive record dimensions')
+
+    fout.write(f'<{tag_prefix} Record Count>\n {n_records}\n</{tag_prefix} Record Count>\n\n')
+    _write_int_block(fout, f'{tag_prefix} Records', records.ravel(), per_line=6)
+    _write_int_block(fout, f'{tag_prefix} Primitive Offsets', offsets, per_line=8)
+    _write_float_block(fout, f'{tag_prefix} Primitive Exponents', archive['exponents'], per_line=5)
+    _write_float_block(
+        fout, f'{tag_prefix} Contraction Coefficients', archive['contraction_coefficients'], per_line=5
+    )
+
+
+def append_contracted_shell_archive(filename, mol, tag_prefix='AIM Basis Shell'):
+    '''Append PySCF's source shell scheme to an existing AIM-WFX-3.0 file.
+
+    Used by the AIM bridge after libaim writes a primitive-only WFX from its
+    in-memory handle. The existing wavefunction blocks are copied verbatim.
+    '''
+    archive = contracted_shell_archive_from_mol(mol)
+    if archive is None:
+        return filename
+    path = os.fspath(filename)
+    with open(path, 'r', encoding='utf-8', newline='') as fin:
+        content = fin.read()
+    if f'<{tag_prefix} Record Count>' in content:
+        return filename
+
+    block = io.StringIO()
+    _write_contracted_shell_archive(block, archive, tag_prefix=tag_prefix)
+    marker = '<End of WFX File>'
+    if marker in content:
+        content = content.replace(marker, block.getvalue() + marker, 1)
+    else:
+        content = content.rstrip() + '\n' + block.getvalue()
+    with open(path, 'w', encoding='utf-8', newline='') as fout:
+        fout.write(content)
+    return filename
+
+
 def write_wfx(
     filename,
     mol,
@@ -582,6 +708,12 @@ def write_wfx(
     n_pert = 3 if (np.linalg.norm(E_vec) > 0.0 or np.linalg.norm(B_vec) > 0.0) else 0
     n_occ_mo = core_prim.shape[1]
     nmo_ext = ext_mo_prim.shape[1]
+    basis_shell_archive = contracted_shell_archive_from_mol(mol)
+    basis_shell_tag_prefix = 'AIM Basis Shell'
+    if relativistic_spinor is not None:
+        q_small = relativistic_spinor.get('quat_S')
+        if q_small is not None and np.asarray(q_small).shape[0] > 0:
+            basis_shell_tag_prefix = 'AIM Large Basis Shell'
 
     with open(filename, 'w', encoding='utf-8') as fout:
         # --- Standard AIMAll Core WFX Blocks ---
@@ -713,6 +845,8 @@ def write_wfx(
             lx, ly, lz = keith_type_to_lxyz(int(tcode))
             fout.write(f' {lx:3d} {ly:3d} {lz:3d}\n')
         fout.write('</Primitive Exponents Lx Ly Lz>\n\n')
+
+        _write_contracted_shell_archive(fout, basis_shell_archive, tag_prefix=basis_shell_tag_prefix)
 
         if edf_primitives is not None and len(edf_primitives.get('exponents', [])) > 0:
             edf_c = np.asarray(edf_primitives['centers'], dtype=np.int64)
@@ -869,6 +1003,72 @@ def _parse_ints(text):
     return np.fromstring(text, sep=' ', dtype=np.int64)
 
 
+def _parse_contracted_shell_archive(sections, n_atoms, tag_prefix='AIM Basis Shell'):
+    suffixes = ('Record Count', 'Records', 'Primitive Offsets', 'Primitive Exponents', 'Contraction Coefficients')
+    names = [f'{tag_prefix} {suffix}' for suffix in suffixes]
+    present = [name in sections for name in names]
+    if not any(present):
+        return None
+    if not all(present):
+        raise ValueError(f'Incomplete {tag_prefix} archive')
+
+    count_values = _parse_ints(sections[names[0]])
+    if count_values.size != 1:
+        raise ValueError(f'Invalid {tag_prefix} record count')
+    n_records = int(count_values[0])
+    if n_records <= 0:
+        raise ValueError(f'Invalid {tag_prefix} record count {n_records}')
+    records = _parse_ints(sections[names[1]])
+    offsets = _parse_ints(sections[names[2]])
+    exponents = _parse_floats(sections[names[3]])
+    coefficients = _parse_floats(sections[names[4]])
+    if records.size != 6 * n_records or offsets.size != n_records + 1:
+        raise ValueError(f'Invalid {tag_prefix} record or offset dimensions')
+    records = records.reshape(n_records, 6)
+    n_primitives = int(exponents.size)
+    if coefficients.size != n_primitives or offsets[0] != 0 or offsets[-1] != n_primitives:
+        raise ValueError(f'Invalid {tag_prefix} primitive dimensions')
+    if not np.all(np.isfinite(exponents)) or not np.all(np.isfinite(coefficients)):
+        raise ValueError(f'Non-finite values in {tag_prefix} archive')
+
+    counts = np.diff(offsets)
+    center_1, angular, cart, group, normalized, count_col = records.T
+    if (np.any(counts <= 0) or np.any(count_col != counts) or
+            np.any(center_1 < 1) or np.any(center_1 > int(n_atoms)) or
+            np.any(angular < 0) or
+            np.any((cart != 0) & (cart != 1)) or np.any(group < 0) or
+            np.any((normalized != 0) & (normalized != 1))):
+        raise ValueError(f'Invalid values in {tag_prefix} records')
+
+    # A group is one native shell with one or more contraction vectors.
+    group_first = {}
+    for i, group_id in enumerate(group):
+        group_id = int(group_id)
+        if group_id not in group_first:
+            group_first[group_id] = i
+            continue
+        j = group_first[group_id]
+        p0, p1 = int(offsets[i]), int(offsets[i + 1])
+        q0, q1 = int(offsets[j]), int(offsets[j + 1])
+        if (center_1[i] != center_1[j] or angular[i] != angular[j] or cart[i] != cart[j] or
+                normalized[i] != normalized[j] or p1 - p0 != q1 - q0 or
+                not np.array_equal(exponents[p0:p1], exponents[q0:q1])):
+            raise ValueError(f'Inconsistent contractions in {tag_prefix} group {group_id}')
+
+    return {
+        'n_shell_records': n_records,
+        'n_primitives': n_primitives,
+        'center_index': np.asarray(center_1 - 1, dtype=np.int32),
+        'angular_momentum': np.asarray(angular, dtype=np.int32),
+        'is_cartesian': np.asarray(cart, dtype=np.int32),
+        'group_index': np.asarray(group, dtype=np.int32),
+        'coefficients_are_normalized': np.asarray(normalized, dtype=np.int32),
+        'primitive_offsets': np.asarray(offsets, dtype=np.int32),
+        'exponents': np.asarray(exponents, dtype=np.float64),
+        'contraction_coefficients': np.asarray(coefficients, dtype=np.float64),
+    }
+
+
 def _parse_mo_prim_section(body, nprim):
     '''Parse <MO Number> i </MO Number> blocks into an (nprim, nmo) float array.'''
     # Split on <MO Number> ... </MO Number>
@@ -1020,6 +1220,19 @@ def read_wfx(filename):
     else:
         data['pga_wfx_version'] = None
         data['generator'] = qgen
+
+    for prefix, key in (
+        ('AIM Basis Shell', 'contracted_shells'),
+        ('AIM Large Basis Shell', 'contracted_shells_large'),
+        ('AIM Small Basis Shell', 'contracted_shells_small'),
+    ):
+        shell_tag_names = [
+            f'{prefix} {suffix}' for suffix in
+            ('Record Count', 'Records', 'Primitive Offsets', 'Primitive Exponents', 'Contraction Coefficients')
+        ]
+        if any(name in sections for name in shell_tag_names) and data['aim_wfx_version'] is None:
+            raise ValueError(f'{prefix} archive requires AIM Extended WFX Version')
+        data[key] = _parse_contracted_shell_archive(sections, data['n_nuclei'], tag_prefix=prefix)
 
     data['pair_density_unavailable'] = ('AIM Pair Density Unavailable' in sections)
     data['xc_tier'] = (

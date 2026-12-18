@@ -237,6 +237,43 @@ def _write_unrolled_primitives(g_basis, sector, centers_0, lxyz, exps, coeffs=No
             gu.create_dataset('coefficients', data=np.asarray(coeffs, dtype=np.float64))
 
 
+def _write_contracted_shell_archive(g_basis, sector, archive):
+    if archive is None or int(archive.get('n_shell_records', 0)) <= 0:
+        return
+    n_shells = int(archive['n_shell_records'])
+    n_primitives = int(archive['n_primitives'])
+    center = np.asarray(archive['center_index'], dtype=np.int32).reshape(-1)
+    angular = np.asarray(archive['angular_momentum'], dtype=np.int32).reshape(-1)
+    cart = np.asarray(archive['is_cartesian'], dtype=np.int32).reshape(-1)
+    group = np.asarray(archive['group_index'], dtype=np.int32).reshape(-1)
+    normalized = np.asarray(archive['coefficients_are_normalized'], dtype=np.int32).reshape(-1)
+    offsets = np.asarray(archive['primitive_offsets'], dtype=np.int32).reshape(-1)
+    exponents = np.asarray(archive['exponents'], dtype=np.float64).reshape(-1)
+    coefficients = np.asarray(archive['contraction_coefficients'], dtype=np.float64).reshape(-1)
+    if (n_primitives <= 0 or center.size != n_shells or angular.size != n_shells or
+            cart.size != n_shells or group.size != n_shells or normalized.size != n_shells or
+            offsets.size != n_shells + 1 or exponents.size != n_primitives or
+            coefficients.size != n_primitives or offsets[0] != 0 or offsets[-1] != n_primitives or
+            np.any(np.diff(offsets) <= 0) or np.any(center < 0) or np.any(angular < 0) or
+            np.any((cart != 0) & (cart != 1)) or np.any(group < 0) or
+            np.any((normalized != 0) & (normalized != 1)) or
+            not np.all(np.isfinite(exponents)) or not np.all(np.isfinite(coefficients))):
+        raise ValueError(f'Invalid contracted-shell archive for {sector}')
+
+    gs = g_basis[sector] if sector in g_basis else g_basis.create_group(sector)
+    g_shell = gs.create_group('contracted_shells')
+    g_shell.create_dataset('n_shell_records', data=np.int32(n_shells))
+    g_shell.create_dataset('n_primitives', data=np.int32(n_primitives))
+    g_shell.create_dataset('center_index', data=center)
+    g_shell.create_dataset('angular_momentum', data=angular)
+    g_shell.create_dataset('is_cartesian', data=cart)
+    g_shell.create_dataset('group_index', data=group)
+    g_shell.create_dataset('coefficients_are_normalized', data=normalized)
+    g_shell.create_dataset('primitive_offsets', data=offsets)
+    g_shell.create_dataset('exponents', data=exponents)
+    g_shell.create_dataset('contraction_coefficients', data=coefficients)
+
+
 def _write_default_placeholders(groups, aim_results=None, wfx_source_tag='AIM-WFX-3.0'):
     g_mc = groups['multicomponent']
     if 'n_species' not in g_mc:
@@ -503,6 +540,8 @@ def wfx_to_aimh5(wfx_path, h5_path, mol_id=None, project_title=None):
         ctr0_l = np.asarray(data['prim_centers'], dtype=np.int32) - 1
         prim_sector = 'electronic_large' if is_4c else 'electronic_scalar'
         _write_unrolled_primitives(g_bas, prim_sector, ctr0_l, lxyz_l, data['prim_exponents'])
+        archive_key = 'contracted_shells_large' if is_4c else 'contracted_shells'
+        _write_contracted_shell_archive(g_bas, prim_sector, data.get(archive_key))
 
         if is_4c and rel is not None and int(rel.get('n_prim_S', 0)) > 0:
             n_ps = int(rel['n_prim_S'])
@@ -515,6 +554,7 @@ def wfx_to_aimh5(wfx_path, h5_path, mol_id=None, project_title=None):
                 np.asarray(rel['prim_centers_S'], dtype=np.int32) - 1,
                 lxyz_s, rel['prim_exps_S'],
             )
+            _write_contracted_shell_archive(g_bas, 'electronic_small', data.get('contracted_shells_small'))
 
         edf = data.get('edf_primitives')
         if edf is not None and int(edf.get('n_edf', 0)) > 0 and 'exponents' in edf:
@@ -680,6 +720,46 @@ def aimh5_to_wfx(h5_path, wfx_path, mol_id=None):
             w(f' {int(a)} {int(b)} {int(c)}')
         w(f'</{tag}>')
 
+    def _emit_contracted_shell_archive(bas_group, sector, tag_prefix):
+        shell_path = f'{sector}/contracted_shells'
+        if shell_path not in bas_group:
+            return
+        shell = bas_group[shell_path]
+        n_records = int(shell['n_shell_records'][()])
+        n_primitives = int(shell['n_primitives'][()])
+        offsets = np.asarray(shell['primitive_offsets'][:], dtype=np.int64)
+        centers = np.asarray(shell['center_index'][:], dtype=np.int64) + 1
+        exponents = np.asarray(shell['exponents'][:], dtype=np.float64)
+        coefficients = np.asarray(shell['contraction_coefficients'][:], dtype=np.float64)
+        angular = np.asarray(shell['angular_momentum'][:], dtype=np.int64)
+        cart = np.asarray(shell['is_cartesian'][:], dtype=np.int64)
+        groups = np.asarray(shell['group_index'][:], dtype=np.int64)
+        normalized = np.asarray(shell['coefficients_are_normalized'][:], dtype=np.int64)
+        if (offsets.size != n_records + 1 or offsets[0] != 0 or offsets[-1] != n_primitives or
+                np.any(np.diff(offsets) <= 0) or exponents.size != n_primitives or
+                coefficients.size != n_primitives or not np.all(np.isfinite(exponents)) or
+                not np.all(np.isfinite(coefficients))):
+            raise ValueError(f'Invalid contracted-shell archive dimensions in {sector}')
+        records = np.column_stack((
+            centers,
+            angular,
+            cart,
+            groups,
+            normalized,
+            np.diff(offsets),
+        ))
+        if (records.shape != (n_records, 6) or np.any(centers < 1) or
+                np.any(angular < 0) or np.any((cart != 0) & (cart != 1)) or
+                np.any(groups < 0) or np.any((normalized != 0) & (normalized != 1))):
+            raise ValueError(f'Invalid contracted-shell archive dimensions in {sector}')
+        w(f'<{tag_prefix} Record Count>')
+        w(f' {n_records}')
+        w(f'</{tag_prefix} Record Count>')
+        _emit_ints(f'{tag_prefix} Records', records)
+        _emit_ints(f'{tag_prefix} Primitive Offsets', offsets)
+        _emit_reals(f'{tag_prefix} Primitive Exponents', exponents)
+        _emit_reals(f'{tag_prefix} Contraction Coefficients', coefficients)
+
     with h5py.File(h5_p, 'r') as hf:
         root = _open_mol_root_ro(hf, mid)
         idx_base = int(root.attrs.get('index_base', hf.attrs.get('index_base', 0)))
@@ -811,6 +891,10 @@ def aimh5_to_wfx(h5_path, wfx_path, mol_id=None):
             w(f' {pga_v}')
             w('</PGA Extended WFX Version>')
         _emit_lxyz('Primitive Exponents Lx Ly Lz', lx, ly, lz)
+        shell_prefix = 'AIM Large Basis Shell' if sector == 'electronic_large' else 'AIM Basis Shell'
+        _emit_contracted_shell_archive(bas, sector, shell_prefix)
+        if is_4c:
+            _emit_contracted_shell_archive(bas, 'electronic_small', 'AIM Small Basis Shell')
 
         if 'c_au' in sys_g:
             w('<Speed of Light au>')
@@ -1208,6 +1292,9 @@ def _write_scalar_basis_and_edf(g_bas, mol, prim_centers_1based, prim_types, pri
         g_bas, 'electronic_scalar',
         np.asarray(prim_centers_1based, dtype=np.int32) - 1,
         lxyz, prim_exps,
+    )
+    _write_contracted_shell_archive(
+        g_bas, 'electronic_scalar', wfx_format.contracted_shell_archive_from_mol(mol)
     )
     if edf is not None and len(edf.get('exponents', [])) > 0:
         n_edf = int(len(edf['exponents']))
@@ -1886,6 +1973,9 @@ def _write_4c_object_to_aimh5(
             g_bas, 'electronic_large',
             np.asarray(unf['prim_centers_L'], dtype=np.int32) - 1,
             lxyz_l, unf['prim_exps_L'],
+        )
+        _write_contracted_shell_archive(
+            g_bas, 'electronic_large', wfx_format.contracted_shell_archive_from_mol(mol)
         )
         if n_prim_s > 0:
             lxyz_s = np.asarray([wfx_format.keith_type_to_lxyz(int(t)) for t in unf['prim_types_S']], dtype=np.int32).reshape(n_prim_s, 3)
