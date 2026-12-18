@@ -35,6 +35,7 @@ from pyscf import lib
 from pyscf import mcscf
 from pyscf import scf
 from pyscf import symm
+from pyscf.tools import aim_operator
 from pyscf.tools import wfx_format
 
 
@@ -529,6 +530,8 @@ def wfx_to_aimh5(wfx_path, h5_path, mol_id=None, project_title=None):
             g_sys.create_dataset('pair_density_unavailable', data=np.int32(0))
         if data.get('xc_tier') is not None:
             g_sys.create_dataset('xc_tier', data=np.int32(data['xc_tier']))
+        if data.get('operator_record') is not None:
+            aim_operator.record_to_h5(g_sys, data['operator_record'], _put_str_scalar, _put_str_array)
 
         # 3. /basis
         n_prim = int(data['n_primitives'])
@@ -1137,14 +1140,17 @@ def aimh5_to_wfx(h5_path, wfx_path, mol_id=None):
             w('</Extended MO Primitive Coefficients>')
 
         if 'ext_efield_au' in fld and 'ext_bfield_au' in fld:
+            # E and B, six numbers: a field-free state says so (more numbers would be read as a
+            # vector potential and a gauge origin)
             ef = np.asarray(fld['ext_efield_au'][:], dtype=np.float64)
             bf = np.asarray(fld['ext_bfield_au'][:], dtype=np.float64)
-            if np.any(ef != 0.0) or np.any(bf != 0.0):
-                w('<External Electromagnetic Fields>')
-                w(f' {ef[0]:22.15E} {ef[1]:22.15E} {ef[2]:22.15E}')
-                w(f' {bf[0]:22.15E} {bf[1]:22.15E} {bf[2]:22.15E}')
-                w(' 0.000000000000000E+00 0.000000000000000E+00 0.000000000000000E+00 0.000000000000000E+00 0.000000000000000E+00 0.000000000000000E+00')
-                w('</External Electromagnetic Fields>')
+            w('<External Electromagnetic Fields>')
+            w(f' {ef[0]:22.15E} {ef[1]:22.15E} {ef[2]:22.15E}')
+            w(f' {bf[0]:22.15E} {bf[1]:22.15E} {bf[2]:22.15E}')
+            w('</External Electromagnetic Fields>')
+
+        operator_record = aim_operator.record_from_h5(sys_g, _decode_str)
+        lines.extend(aim_operator.top_level_lines(operator_record))
 
         if 'state_ensemble' in rdm:
             gens = rdm['state_ensemble']
@@ -1203,6 +1209,7 @@ def aimh5_to_wfx(h5_path, wfx_path, mol_id=None):
             w('<Relativistic Hamiltonian>')
             w(f' {ham} {c_au:22.15E}')
             w('</Relativistic Hamiltonian>')
+            lines.extend(aim_operator.relativistic_block_lines(operator_record))
             if 'nuclear_charge_model' in geom:
                 w('<Nuclear Charge Distribution>')
                 w(f" {_decode_str(geom['nuclear_charge_model'][()])}")
@@ -1454,7 +1461,7 @@ def _write_pyscf_integrals(g_int, mol, mf_opt=None, include_2e=False, tau=1e-13)
 def _write_scalar_system(
     g_sys, mol, *, title_str, model_str, energy_tot, virial_ratio=2.0,
     mult=None, is_spinor=False, is_spin_free=True, c_au=None,
-    pair_density_unavailable=False, xc_tier=None,
+    pair_density_unavailable=False, xc_tier=None, operator_record=None,
 ):
     neleca, nelecb = mol.nelec
     nelec_tot = neleca + nelecb
@@ -1481,6 +1488,8 @@ def _write_scalar_system(
     g_sys.create_dataset('pair_density_unavailable', data=np.int32(1 if pair_density_unavailable else 0))
     if xc_tier is not None:
         g_sys.create_dataset('xc_tier', data=np.int32(xc_tier))
+    if operator_record is not None:
+        aim_operator.record_to_h5(g_sys, operator_record, _put_str_scalar, _put_str_array)
 
 
 def _write_scalar_basis_and_edf(g_bas, mol, prim_centers_1based, prim_types, prim_exps, edf):
@@ -1648,6 +1657,35 @@ def _determinant_spatial_rdms(occupations_alpha, occupations_beta):
     )
     chemist = np.ascontiguousarray(canonical.transpose(0, 2, 1, 3))
     return density, chemist, canonical
+
+
+def _scf_state_record(mol, mf, energy, method):
+    '''The state-catalog entry of the converged SCF determinant of ``mf``: the state AIM
+    analyses, selected, with the convergence flag of the solver.'''
+    converged = getattr(mf, 'converged', None)
+    converged = bool(converged) if converged is not None else False
+    return {
+        'state_idx': 1,
+        'state_id': 0,
+        'producer': 'PySCF',
+        'method': str(method),
+        'has_native_root': False,
+        'has_ensemble_id': False,
+        'has_ensemble_member': True,
+        'ensemble_member': False,
+        'has_multiplicity': True,
+        'mult': max(1, abs(int(mol.spin)) + 1),
+        'has_spin_projection': False,
+        'has_energy': True,
+        'energy': float(energy),
+        'has_ensemble_weight': False,
+        'weight': 0.0,
+        'label': f'{method} state',
+        'solved': True,
+        'converged': converged,
+        'selected': True,
+        'data_status': None if converged else f'PySCF did not report {method} convergence',
+    }
 
 
 def _root_metadata(
@@ -1972,8 +2010,23 @@ def _build_scalar_rdm_archive(
         (int(record['bra_state_id']), str(record['density_kind']))
         for record in tensors if int(record['rank']) == 1
     }
+    determinant_ids = set()
     for state in states:
         state_id = int(state.get('state_id', int(state['state_idx']) - 1))
+        if state.get('determinant'):
+            # A single determinant: its pair density is the antisymmetrized product of the exported
+            # 1-RDM (D^2 = D, which AIM verifies before it builds the pair). Nothing else is claimed.
+            determinant_ids.add(state_id)
+            kinds = sorted(kind for sid, kind in present_rank1 if sid == state_id)
+            for kind in kinds:
+                coverage.append({
+                    'state_id': state_id, 'rank': 2,
+                    'species_by_leg': ['electron', 'electron'], 'density_kind': kind,
+                    'status': 'NOT_EXPORTED',
+                    'reason': 'single determinant: no 2-RDM tensor is stored, AIM derives the exact pair '
+                              'density from the exported idempotent 1-RDM',
+                })
+            continue
         for kind in ('CI_UNRELAXED', 'ZVEC_RELAXED'):
             if (state_id, kind) not in present_rank1:
                 coverage.append({
@@ -2072,6 +2125,8 @@ def _build_scalar_rdm_archive(
 
     for state in states:
         state_id = int(state.get('state_id', int(state['state_idx']) - 1))
+        if state_id in determinant_ids:
+            continue
         if state_id not in active_state_ids:
             coverage.append({
                 'state_id': state_id, 'rank': 2,
@@ -2703,6 +2758,8 @@ def write_aimh5(
         e_tot = float(getattr(obj, 'e_tot', 0.0))
         is_dft = isinstance(obj, dft.rks.KohnShamDFT) or ('KS' in obj.__class__.__name__.upper())
         model_str = obj.__class__.__name__.upper()
+        two_component = isinstance(obj, scf.ghf.GHF) or (hasattr(obj, 'with_x2c') and np.iscomplexobj(obj.mo_coeff))
+        scf_record = None if (two_component or hasattr(obj, 'with_x2c')) else aim_operator.scf_operator_record(obj)
 
         # 2-component complex X2C / GHF
         if isinstance(obj, scf.ghf.GHF) or (hasattr(obj, 'with_x2c') and np.iscomplexobj(obj.mo_coeff)):
@@ -2759,6 +2816,7 @@ def write_aimh5(
                 pair_density_unavailable=bool(is_dft),
                 mf_integrals=obj if include_integrals else None,
                 include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
+                operator_record=scf_record,
             )
 
         # Restricted RHF / ROHF / RKS / ROKS / sfx2c1e
@@ -2778,6 +2836,7 @@ def write_aimh5(
                 prim_c, prim_t, prim_e,
                 ext_mo_prim[:, occ_idx], mo_occ[occ_idx], mo_ene[occ_idx], ['Alpha and Beta'] * len(occ_idx),
                 ext_mo_prim=ext_mo_prim,
+                state_ensemble=[_scf_state_record(mol, obj, e_tot, model_str)],
                 state_rdms=[{'state_idx': 1, 'kind': 'CI_UNRELAXED', 'rdm': D_mo}],
                 active_2rdms={'act_idx': [int(i) + 1 for i in open_idx], 'states': [{'state_idx': 1, 'rdm2': rdm2_open}]},
                 energy_tot=e_tot,
@@ -2786,6 +2845,7 @@ def write_aimh5(
                 pair_density_unavailable=False,
                 mf_integrals=obj if include_integrals else None,
                 include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
+                operator_record=scf_record,
             )
 
         occ_idx = np.where(mo_occ > 1e-14)[0]
@@ -2802,6 +2862,7 @@ def write_aimh5(
             pair_density_unavailable=bool(is_dft),
             mf_integrals=obj if include_integrals else None,
             include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
+            operator_record=scf_record,
         )
 
     raise TypeError(f'Unsupported PySCF object for write_aimh5: {type(obj)!r}')
@@ -2828,6 +2889,7 @@ def _write_scalar_payload_aimh5(
     tau=1e-13,
     ext_fields=None,
     project_title=None,
+    operator_record=None,
 ):
     hf, mol_root, tmp_p = _open_write_target(
         h5_p, mid, project_title=project_title, source_format=wfx_format.AIM_WFX_VERSION, title_str=title_str
@@ -2840,6 +2902,7 @@ def _write_scalar_payload_aimh5(
             title_str=title_str, model_str=model_str, energy_tot=energy_tot,
             is_spinor=is_spinor, is_spin_free=is_spin_free, c_au=c_au,
             pair_density_unavailable=pair_density_unavailable,
+            operator_record=operator_record,
         )
         _write_scalar_basis_and_edf(groups['basis'], mol, prim_c, prim_t, prim_e, edf)
         _write_scalar_orbitals(groups['orbitals'], core_prim, core_occ, core_ene, core_spins, ext_mo_prim=ext_mo_prim)
@@ -2903,7 +2966,8 @@ def _write_4c_object_to_aimh5(
         spinor_coeff = np.asarray(obj.mo_coeff, dtype=np.complex128)
         n_sp = int(spinor_coeff.shape[1])
         sp_ene = np.asarray(obj.mo_energy, dtype=np.float64)
-        ham_label = obj.hamiltonian_label
+        operator_record = aim_operator.krgasscf_operator_record(obj)
+        ham_label = operator_record['hamiltonian'] or obj.hamiltonian_label
         kmode = obj.kramers_mode
         model_str = f'{ham_label}-{obj.__class__.__name__}'
         selected_root = _selected_root_index(state, len(obj.ci))
@@ -2957,50 +3021,28 @@ def _write_4c_object_to_aimh5(
         title_str = title or f'PySCF {model_str}'
     else:
         mf = obj
-        c_light = float(getattr(mf, '_pga_c_light', lib.param.LIGHT_SPEED))
+        # the operator is read from the SCF object (integral classes of its last iteration), never
+        # from its class name: a state without (SS|SS) is not Dirac-Coulomb and is not labelled so
+        operator_record = aim_operator.scf_operator_record(mf)
+        c_light = float(operator_record['c_light'])
         n2c = mol.nao_2c()
         spinor_coeff = np.asarray(mf.mo_coeff[:, n2c:], dtype=np.complex128)
         n_sp = int(spinor_coeff.shape[1])
         sp_ene = np.asarray(mf.mo_energy[n2c:], dtype=np.float64)
         sp_occ = np.asarray(mf.mo_occ[n2c:], dtype=np.float64)
-        if getattr(mf, 'with_breit', False):
-            ham_label = '4C-DCB'
-        elif getattr(mf, 'with_gaunt', False):
-            ham_label = '4C-DCG'
-        else:
-            ham_label = '4C-DC'
+        ham_label = operator_record['hamiltonian']
         kmode = 'KR'
-        model_str = f'{ham_label}-DHF'
+        is_ks_state = operator_record['xc_functional'] is not None
+        model_str = f'{ham_label}-DKS' if is_ks_state else f'{ham_label}-DHF'
         e_tot = float(getattr(mf, 'e_tot', 0.0))
         D_dhf = np.diag(sp_occ.astype(np.complex128))
         k1_blocks = [{'state_idx_0': 0, 'kind': 'DHF', 'rdm': D_dhf}]
         k2_blocks = []
         act_map_0 = []
-        state_ensemble = []
-        conv = getattr(mf, 'converged', None)
-        conv = bool(conv) if conv is not None else False
-        state_ensemble.append({
-            'state_idx': 1,
-            'state_id': 0,
-            'producer': 'PySCF',
-            'method': 'DHF',
-            'has_native_root': False,
-            'has_ensemble_id': False,
-            'has_ensemble_member': True,
-            'ensemble_member': False,
-            'has_multiplicity': True,
-            'mult': max(1, abs(int(mol.spin)) + 1),
-            'has_spin_projection': False,
-            'has_energy': True,
-            'energy': e_tot,
-            'has_ensemble_weight': False,
-            'weight': 0.0,
-            'label': 'DHF state',
-            'solved': True,
-            'converged': conv,
-            'selected': False,
-            'data_status': None if conv else 'PySCF did not report DHF convergence',
-        })
+        method = 'DKS' if is_ks_state else 'DHF'
+        state_record = _scf_state_record(mol, mf, e_tot, method)
+        state_record['determinant'] = True
+        state_ensemble = [state_record]
         title_str = title or f'PySCF {model_str}'
 
     unf = wfx_format.unfold_spinors_to_quaternion_primitives(mol, mf, spinor_coeff, c_light=c_light)
@@ -3034,9 +3076,15 @@ def _write_4c_object_to_aimh5(
         g_sys.create_dataset('is_spinor', data=np.int32(1))
         g_sys.create_dataset('is_spin_free', data=np.int32(0))
         g_sys.create_dataset('c_au', data=np.float64(c_light))
-        full_pair_density = bool(k2_blocks) and len(act_map_0) == n_sp
+        if isinstance(obj, KRGASSCF):
+            full_pair_density = bool(k2_blocks) and len(act_map_0) == n_sp
+        else:
+            # a determinant: its pair density is fixed by the 1-RDM, unless the energy is a
+            # Kohn-Sham functional, whose pair density is not that of the determinant
+            full_pair_density = not is_ks_state
         g_sys.create_dataset('pair_density_unavailable', data=np.int32(0 if full_pair_density else 1))
         _put_str_scalar(g_sys, 'relativistic_hamiltonian', ham_label)
+        aim_operator.record_to_h5(g_sys, operator_record, _put_str_scalar, _put_str_array)
         _put_str_scalar(g_sys, 'kramers_symmetry_mode', kmode)
         _put_str_scalar(g_sys, 'pga_extended_wfx_version', f'{wfx_format.PGA_WFX_VERSION}  {wfx_format.PGA_WFX_GENERATOR}')
         _put_str_scalar(g_sys, 'aim_extended_wfx_version', f'{wfx_format.AIM_WFX_VERSION}  {wfx_format.PGA_WFX_GENERATOR}')

@@ -39,6 +39,7 @@ from pyscf.fci import cistring
 from pyscf.fci import spin_op
 from pyscf.grad import sacasscf as sacasscf_grad
 from pyscf.mcscf import newton_casscf
+from pyscf.tools import aim_operator
 
 AIM_WFX_VERSION = 'AIM-WFX-3.0'
 PGA_WFX_VERSION = 'PGA-WFX-2.0'
@@ -530,10 +531,31 @@ def append_contracted_shell_archive(filename, mol, tag_prefix='AIM Basis Shell')
     return filename
 
 
+def _write_wfx_of_object(
+    filename, obj, *, mo_coeff=None, state=None, title=None,
+    restore_ecp_edf=True, edf_primitives=None, ext_fields=None,
+):
+    '''``write_wfx`` of a calculation object: its AIM-H5 export converted to WFX, so that
+    both containers carry the same state, operator record and catalog.'''
+    import tempfile
+    from pyscf.tools import aimh5_format
+
+    if mo_coeff is not None:
+        raise TypeError('write_wfx of a calculation object takes no mo_coeff argument')
+    with tempfile.TemporaryDirectory() as tmp:
+        h5_path = os.path.join(tmp, 'object.aimh5')
+        aimh5_format.write_aimh5(
+            h5_path, obj, state=state, title=title, include_integrals=False,
+            restore_ecp_edf=restore_ecp_edf, edf_primitives=edf_primitives, ext_fields=ext_fields,
+        )
+        aimh5_format.aimh5_to_wfx(h5_path, filename)
+    return filename
+
+
 def write_wfx(
     filename,
     mol,
-    mo_coeff,
+    mo_coeff=None,
     mo_occ=None,
     mo_energy=None,
     energy_tot=None,
@@ -559,6 +581,9 @@ def write_wfx(
     nuclear_charges_override=None,
     pair_density_unavailable=False,
     xc_tier=None,
+    operator_record=None,
+    state=None,
+    restore_ecp_edf=True,
 ):
     r'''Write a backward-compatible AIMAll ``.wfx`` file augmented with
     ``AIM-WFX-3.0`` / ``PGA-WFX-2.0`` extended Keith ``1..84`` (`s..i`),
@@ -566,11 +591,23 @@ def write_wfx(
     multi-spin, state-interaction, external-field, active 2-RDM, and dynamic
     linear-response sections.
 
+    ``mol`` may also be a PySCF calculation object (SCF, CASSCF/CASCI, FCI,
+    KRGASSCF, MP2, CCSD).  The object is exported by the same writer as
+    :func:`pyscf.tools.aimh5_format.write_aimh5` (the file is its AIM-H5 export
+    converted to WFX), so ``state`` selects the root exactly as there and
+    ``title`` names the file; the other array arguments must then be left out.
+
     Args:
         filename : str
             Output ``.wfx`` path.
-        mol : pyscf.gto.Mole
+        mol : pyscf.gto.Mole or calculation object
             PySCF molecule (supports both ``mol.cart == False`` and ``mol.cart == True``).
+        operator_record : dict, optional
+            The native-operator record of :func:`pyscf.tools.aim_operator.scf_operator_record`
+            (integral classes, small-small model, energy manifest, approximation,
+            functional), written as the ``<AIM ...>`` tags of CONVENTIONS.md 4.4 item 5.
+        state : int, optional
+            Root of a calculation object (zero-based); only for objects.
         mo_coeff : ndarray of shape (nao, nmo) or tuple (mo_a, mo_b)
             Common orthonormal MO coefficient matrix (stored in full in
             ``<Extended MO Primitive Coefficients>``).
@@ -609,6 +646,15 @@ def write_wfx(
             Each entry: ``{'pert_label': str, 'omega': float, 'gamma': float,
             'part': 'REAL'|'IMAG', 'rdm': (nmo, nmo) ndarray}``.
     '''
+    if not isinstance(mol, gto.mole.MoleBase):
+        return _write_wfx_of_object(
+            filename, mol, mo_coeff=mo_coeff, state=state,
+            title=None if title == 'PySCF Expanded WFX' else title,
+            restore_ecp_edf=restore_ecp_edf, edf_primitives=edf_primitives, ext_fields=ext_fields,
+        )
+    if mo_coeff is None:
+        raise TypeError('write_wfx(filename, mol, mo_coeff, ...) needs the MO coefficients of a molecule')
+
     is_uhf = isinstance(mo_coeff, (tuple, list)) or (
         isinstance(mo_coeff, np.ndarray) and mo_coeff.ndim == 3
     )
@@ -705,6 +751,10 @@ def write_wfx(
             B_vec[:] = np.asarray(ext_fields['B'], dtype=np.float64)
         if 'EFG' in ext_fields and ext_fields['EFG'] is not None:
             EFG_vec[:] = np.asarray(ext_fields['EFG'], dtype=np.float64)
+    if np.any(EFG_vec != 0.0):
+        raise ValueError(
+            'the <External Electromagnetic Fields> block of AIM-WFX-3.0 holds E and B (6 numbers, or 9 and 12 '
+            'with a vector potential and a gauge origin); it has no entry for a field gradient')
 
     n_pert = 3 if (np.linalg.norm(E_vec) > 0.0 or np.linalg.norm(B_vec) > 0.0) else 0
     n_occ_mo = core_prim.shape[1]
@@ -882,8 +932,19 @@ def write_wfx(
         fout.write('<External Electromagnetic Fields>\n')
         fout.write(' %22.15E %22.15E %22.15E\n' % tuple(E_vec))
         fout.write(' %22.15E %22.15E %22.15E\n' % tuple(B_vec))
-        fout.write(' %22.15E %22.15E %22.15E %22.15E %22.15E %22.15E\n' % tuple(EFG_vec))
         fout.write('</External Electromagnetic Fields>\n\n')
+
+        if operator_record is not None:
+            for line in aim_operator.top_level_lines(operator_record):
+                fout.write(line + '\n')
+            fout.write('\n')
+        if relativistic_spinor is None:
+            # An absent tag means point nuclei; a scalar state with Gaussian nuclei says so here
+            # (a spinor block carries its own tag).
+            model, zetas = aim_operator.nuclear_model(mol)
+            if model == 'GAUSSIAN':
+                fout.write(f'<Nuclear Charge Distribution>\n {model}\n</Nuclear Charge Distribution>\n\n')
+                _write_float_block(fout, 'Nuclear Gaussian Exponents', zetas, per_line=5)
 
         if state_ensemble is not None:
             fout.write('<State Ensemble Metadata>\n')
@@ -1564,6 +1625,7 @@ def read_wfx(filename):
             raise ValueError(f'{prefix} archive requires AIM Extended WFX Version')
         data[key] = _parse_contracted_shell_archive(sections, data['n_nuclei'], tag_prefix=prefix)
 
+    data['operator_record'] = aim_operator.record_from_wfx_text(content)
     data['pair_density_unavailable'] = ('AIM Pair Density Unavailable' in sections)
     data['xc_tier'] = (
         int(sections['AIM XC Tier'].strip().split()[0])
@@ -3449,6 +3511,17 @@ def _write_relativistic_spinor_blocks(fout, rel):
     fout.write(f' {ham_label}  {c_au:22.15E}\n')
     fout.write('</Relativistic Hamiltonian>\n\n')
 
+    record = rel.get('operator_record')
+    if record is not None:
+        for line in aim_operator.relativistic_block_lines(record):
+            fout.write(line + '\n')
+        fout.write('\n')
+    nuc_model = rel.get('nuclear_model')
+    if nuc_model is not None:
+        fout.write(f'<Nuclear Charge Distribution>\n {nuc_model[0]}\n</Nuclear Charge Distribution>\n')
+        _write_float_block(fout, 'Nuclear Gaussian Exponents', nuc_model[1], per_line=5)
+        fout.write('\n')
+
     kmode = str(rel.get('kramers_mode', 'KR'))
     fout.write('<Kramers Symmetry Mode>\n')
     fout.write(f' {kmode}\n')
@@ -4121,8 +4194,11 @@ def export_krgasscf_wfx(
             }
 
     sp_occ_diag = np.real(np.diag(D0)).copy()
+    operator_record = aim_operator.krgasscf_operator_record(mc)
     rel_payload = {
-        'hamiltonian': mc.hamiltonian_label,
+        'hamiltonian': operator_record['hamiltonian'] or mc.hamiltonian_label,
+        'operator_record': operator_record,
+        'nuclear_model': operator_record['nuclear_model'],
         'c_light': mc.c_light,
         'kramers_mode': mc.kramers_mode,
         'gas_spec': {
