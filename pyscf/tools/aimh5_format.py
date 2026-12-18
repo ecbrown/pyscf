@@ -18,6 +18,7 @@ Canonical 14-group AIM HDF5 (``aimh5`` v1.0, ``.h5`` / ``.aimh5``, HDF5
 ``libver=('v110', 'v110')``) exporter, converter, and reader for PySCF.
 '''
 
+import io
 import math
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ from pyscf import gto
 from pyscf import lib
 from pyscf import mcscf
 from pyscf import scf
+from pyscf import symm
 from pyscf.tools import wfx_format
 
 
@@ -670,6 +672,9 @@ def wfx_to_aimh5(wfx_path, h5_path, mol_id=None, project_title=None):
                 gk2.create_dataset('re', data=np.stack([np.real(b['rdm2']).ravel() for b in sts], axis=0))
                 gk2.create_dataset('im', data=np.stack([np.imag(b['rdm2']).ravel() for b in sts], axis=0))
 
+        if data.get('rdm_archive') is not None:
+            _write_generic_rdm_archive_h5(g_rdm, data['rdm_archive'])
+
         # 6. /fields
         ef = np.asarray(data['ext_fields']['E'], dtype=np.float64) if data.get('ext_fields') else np.zeros(3, dtype=np.float64)
         bf = np.asarray(data['ext_fields']['B'], dtype=np.float64) if data.get('ext_fields') else np.zeros(3, dtype=np.float64)
@@ -690,6 +695,193 @@ def wfx_to_aimh5(wfx_path, h5_path, mol_id=None, project_title=None):
     if tmp_p is not None:
         os.replace(tmp_p, h5_p)
     return str(h5_p)
+
+
+def _read_generic_rdm_archive_h5(g_rdm):
+    if 'state_catalog' not in g_rdm or 'tensors' not in g_rdm:
+        return None
+
+    def count(container):
+        if 'record_count' not in container.attrs:
+            raise ValueError(f'Missing record_count in {container.name}')
+        value = int(container.attrs['record_count'])
+        if value < 0:
+            raise ValueError(f'Negative record_count in {container.name}')
+        return value
+
+    def child(container, prefix, index):
+        name = f'{prefix}_{int(index):020d}'
+        if name not in container:
+            raise ValueError(f'Missing {container.name}/{name}')
+        return container[name]
+
+    states = []
+    state_group = g_rdm['state_catalog']
+    for i in range(count(state_group)):
+        group = child(state_group, 'state', i)
+        state = {
+            'state_id': int(group['state_id'][()]),
+            'has_native_root': bool(int(group['has_native_root'][()])),
+            'has_ensemble_id': bool(int(group['has_ensemble_id'][()])),
+            'has_ensemble_member': bool(int(group['has_ensemble_member'][()])),
+            'has_multiplicity': bool(int(group['has_multiplicity'][()])),
+            'has_spin_projection': bool(int(group['has_spin_projection'][()])),
+            'has_energy': bool(int(group['has_energy'][()])),
+            'has_ensemble_weight': bool(int(group['has_ensemble_weight'][()])),
+            'solved': bool(int(group['solved'][()])),
+            'converged': bool(int(group['converged'][()])),
+            'selected': bool(int(group['selected'][()])),
+        }
+        for name in ('producer', 'method', 'symmetry', 'spin_sector', 'label', 'ensemble_label', 'data_status'):
+            if name in group:
+                value = _decode_str(group[name][()])
+                state[name] = value or None
+        if state['has_native_root']:
+            state['native_root'] = int(group['native_root'][()])
+            state['native_root_index_base'] = int(group['root_index_base'][()])
+            state['native_root_resolved'] = bool(int(group['root_resolved'][()]))
+        if state['has_ensemble_id']:
+            state['ensemble_id'] = int(group['ensemble_id'][()])
+        if state['has_ensemble_member']:
+            state['ensemble_member'] = bool(int(group['ensemble_member'][()]))
+        if state['has_multiplicity']:
+            state['mult'] = int(group['multiplicity'][()])
+        if state['has_spin_projection']:
+            state['spin_projection'] = float(group['spin_projection'][()])
+        if state['has_energy']:
+            state['energy'] = float(group['energy_hartree'][()])
+        if state['has_ensemble_weight']:
+            state['weight'] = float(group['ensemble_weight'][()])
+        links_group = group['links']
+        state_links = []
+        for j in range(count(links_group)):
+            link = child(links_group, 'link', j)
+            state_links.append({
+                'state_id': int(link['state_id'][()]),
+                'record_id': int(link['record_id'][()]),
+                'rank': int(link['rank'][()]),
+                'wfx_ordinal': int(link['wfx_ordinal'][()]),
+                'density_kind': _decode_str(link['density_kind'][()]),
+                'storage': _decode_str(link['storage'][()]),
+            })
+        state['_links'] = state_links
+        states.append(state)
+
+    roots = []
+    roots_group = g_rdm.get('basis_roots')
+    if roots_group is not None:
+        for i in range(count(roots_group)):
+            group = child(roots_group, 'root', i)
+            roots.append({
+                'basis_id': _decode_str(group['basis_id'][()]),
+                'n_functions': int(group['n_functions'][()]),
+            })
+
+    maps = []
+    maps_group = g_rdm.get('basis_maps')
+    orbital_basis_id = None
+    if maps_group is not None:
+        if 'wfx_orbital_basis_id' in maps_group:
+            orbital_basis_id = _decode_str(maps_group['wfx_orbital_basis_id'][()])
+        for i in range(count(maps_group)):
+            group = child(maps_group, 'map', i)
+            n_parent = int(group['n_parent_functions'][()])
+            n_functions = int(group['n_functions'][()])
+            has_imag = bool(int(group['has_imag'][()]))
+            has_active = bool(int(group['has_active_to_parent'][()]))
+            maps.append({
+                'basis_id': _decode_str(group['basis_id'][()]),
+                'parent_basis_id': _decode_str(group['parent_basis_id'][()]),
+                'state_id': int(group['state_id'][()]),
+                'n_parent_functions': n_parent,
+                'n_functions': n_functions,
+                'coefficients_real': np.asarray(group['coefficients_real'][:], dtype=np.float64).ravel(),
+                'coefficients_imag': (
+                    np.asarray(group['coefficients_imag'][:], dtype=np.float64).ravel() if has_imag else None
+                ),
+                'active_to_parent': (
+                    np.asarray(group['active_to_parent'][:], dtype=np.uint64) if has_active else None
+                ),
+            })
+
+    tensors = []
+    tensor_group = g_rdm['tensors']
+    for i in range(count(tensor_group)):
+        group = child(tensor_group, 'record', i)
+        n_axes = int(group['n_axes'][()])
+        species = []
+        basis_ids = []
+        spin = []
+        for axis in range(n_axes):
+            axis_group = child(group, 'axis', axis)
+            species.append(_decode_str(axis_group['species'][()]))
+            basis_ids.append(_decode_str(axis_group['basis_id'][()]))
+            spin_text = _decode_str(axis_group['spin_component'][()]) if 'spin_component' in axis_group else ''
+            spin.append(spin_text or None)
+        has_source_perm = bool(int(group['has_source_axis_permutation'][()]))
+        has_imag = bool(int(group['has_imag'][()]))
+        has_trace = bool(int(group['has_trace'][()]))
+        has_expected = bool(int(group['has_expected_trace'][()]))
+        record = {
+            'record_id': int(group['record_id'][()]),
+            'bra_state_id': int(group['bra_state_id'][()]),
+            'ket_state_id': int(group['ket_state_id'][()]),
+            'rank': int(group['rank'][()]),
+            'dimensions': np.asarray(group['dimensions'][:], dtype=np.int64).tolist(),
+            'species_by_axis': species,
+            'basis_by_axis': basis_ids,
+            'spin_component_by_axis': spin,
+            'density_kind': _decode_str(group['density_kind'][()]),
+            'normalization': _decode_str(group['normalization'][()]),
+            'basis_scope': _decode_str(group['basis_scope'][()]),
+            'representation': _decode_str(group['representation'][()]),
+            'index_convention': _decode_str(group['index_convention'][()]),
+            'source_index_convention': (
+                _decode_str(group['source_index_convention'][()]) if 'source_index_convention' in group else None
+            ),
+            'metric_convention': _decode_str(group['metric_convention'][()]),
+            'label': _decode_str(group['label'][()]) if 'label' in group else None,
+            'has_trace': has_trace,
+            'trace': [float(group['trace_real'][()]), float(group['trace_imag'][()])] if has_trace else None,
+            'has_expected_trace': has_expected,
+            'expected_trace': [float(group['expected_trace_real'][()]), float(group['expected_trace_imag'][()])] if has_expected else None,
+            'trace_tolerance': float(group['trace_tolerance'][()]),
+            'trace_verified': bool(int(group['trace_verified'][()])),
+            'real_values': np.asarray(group['real_values'][:], dtype=np.float64),
+            'imag_values': np.asarray(group['imag_values'][:], dtype=np.float64) if has_imag else None,
+            'source_axis_permutation': (
+                np.asarray(group['source_axis_permutation'][:], dtype=np.int64).tolist()
+                if has_source_perm else None
+            ),
+        }
+        tensors.append(record)
+
+    coverage = []
+    coverage_group = g_rdm.get('coverage')
+    if coverage_group is not None:
+        for i in range(count(coverage_group)):
+            group = child(coverage_group, 'coverage', i)
+            n_species = int(group['species_count'][()])
+            species_legs = []
+            for leg in range(n_species):
+                leg_group = child(group, 'species_leg', leg)
+                species_legs.append(_decode_str(leg_group['species'][()]))
+            reason = _decode_str(group['reason'][()]) if 'reason' in group else ''
+            coverage.append({
+                'state_id': int(group['state_id'][()]),
+                'rank': int(group['rank'][()]),
+                'species_by_leg': species_legs,
+                'density_kind': _decode_str(group['density_kind'][()]),
+                'status': _decode_str(group['status'][()]),
+                'reason': reason or None,
+            })
+
+    links = [link for state in states for link in state.pop('_links')]
+    return {
+        'states': states, 'links': links, 'basis_roots': roots,
+        'basis_maps': maps, 'tensors': tensors, 'coverage': coverage,
+        'wfx_orbital_basis_id': orbital_basis_id,
+    }
 
 
 def aimh5_to_wfx(h5_path, wfx_path, mol_id=None):
@@ -941,7 +1133,7 @@ def aimh5_to_wfx(h5_path, wfx_path, mol_id=None):
                 w(f' {im + 1}')
                 w('</MO Number>')
                 for k in range(0, n_prim, 5):
-                    w(' '.join(f'{float(v):22.15E}' for v in c_ext[im, k:k + 5]))
+                    w(' '.join(f'{float(v):22.16E}' for v in c_ext[im, k:k + 5]))
             w('</Extended MO Primitive Coefficients>')
 
         if 'ext_efield_au' in fld and 'ext_bfield_au' in fld:
@@ -1118,6 +1310,12 @@ def aimh5_to_wfx(h5_path, wfx_path, mol_id=None):
                 w('</Kramers State Specific Active 2-RDMs>')
 
             w('</Relativistic 4c and X2C Spinor Blocks>')
+
+        generic_archive = _read_generic_rdm_archive_h5(rdm)
+        if generic_archive is not None:
+            generic_lines = io.StringIO()
+            wfx_format._write_generic_rdm_archive(generic_lines, generic_archive)
+            lines.extend(generic_lines.getvalue().splitlines())
 
         w('<End of WFX File>')
 
@@ -1373,6 +1571,691 @@ def _recover_fci_mol_and_mo(fci_obj, ref_obj=None):
                         signs[q] = -1.0
             mo_coeff = mo_coeff * signs[None, :]
     return mol, mo_coeff, mf_tmp
+
+
+def _root_solver_and_index(solver, root_index):
+    '''Resolve a global state-average root to its underlying FCI solver/root.'''
+    solvers = getattr(solver, 'fcisolvers', None)
+    if solvers:
+        offset = 0
+        for subsolver in solvers:
+            nroots = int(getattr(subsolver, 'nroots', 1))
+            if root_index < offset + nroots:
+                return subsolver, root_index - offset
+            offset += nroots
+    return solver, root_index
+
+
+def _selected_root_index(state, nroots):
+    if state is None:
+        return None
+    root_index = int(state)
+    if root_index < 0 or root_index >= int(nroots):
+        raise IndexError(f'state root index {root_index} is outside [0, {int(nroots)})')
+    return root_index
+
+
+def _validated_ensemble_weights(weights, nroots):
+    raw = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if raw.size != int(nroots):
+        raise ValueError(f'Expected {int(nroots)} state weights, received {raw.size}')
+    if not np.all(np.isfinite(raw)) or np.any(raw < 0.0):
+        raise ValueError('State ensemble weights must be finite and nonnegative')
+    total = float(np.sum(raw))
+    if total <= 0.0:
+        raise ValueError('State ensemble weights must have positive total weight')
+    return raw.copy(), raw / total
+
+
+def _restricted_spin_occupations(mol, occupations):
+    occ = np.asarray(occupations, dtype=np.float64).reshape(-1)
+    if not np.all(np.isfinite(occ)):
+        return None
+    alpha = np.zeros(occ.size, dtype=np.float64)
+    beta = np.zeros(occ.size, dtype=np.float64)
+    for index, value in enumerate(occ):
+        rounded = int(round(float(value)))
+        if abs(float(value) - rounded) > 1.0e-10 or rounded not in (0, 1, 2):
+            return None
+        if rounded == 2:
+            alpha[index] = 1.0
+            beta[index] = 1.0
+        elif rounded == 1:
+            if int(mol.spin) > 0:
+                alpha[index] = 1.0
+            elif int(mol.spin) < 0:
+                beta[index] = 1.0
+            else:
+                return None
+    if (int(round(float(np.sum(alpha)))) != int(mol.nelec[0]) or
+            int(round(float(np.sum(beta))) != int(mol.nelec[1]))):
+        return None
+    return alpha, beta
+
+
+def _determinant_spatial_rdms(occupations_alpha, occupations_beta):
+    occ_a = np.asarray(occupations_alpha, dtype=np.float64)
+    occ_b = np.asarray(occupations_beta, dtype=np.float64)
+    if occ_a.shape != occ_b.shape:
+        raise ValueError('Restricted determinant alpha/beta occupation extents differ')
+    da = np.diag(occ_a)
+    db = np.diag(occ_b)
+    density = da + db
+    canonical = (
+        np.einsum('pr,qs->pqrs', density, density)
+        - np.einsum('ps,qr->pqrs', da, da)
+        - np.einsum('ps,qr->pqrs', db, db)
+    )
+    chemist = np.ascontiguousarray(canonical.transpose(0, 2, 1, 3))
+    return density, chemist, canonical
+
+
+def _root_metadata(
+    mol, solver, root_index, *, state_index, weight=1.0, energy=0.0,
+    default_mult=1, calculation=None,
+):
+    '''Build one H5 ensemble record without confusing solver roots with file ordinals.'''
+    root_solver, local_root = _root_solver_and_index(solver, int(root_index))
+
+    label = None
+    for owner, idx in ((solver, int(root_index)), (root_solver, int(local_root))):
+        for attr in ('state_labels', 'root_labels', 'labels'):
+            values = getattr(owner, attr, None)
+            if values is not None:
+                try:
+                    if isinstance(values, (str, bytes)):
+                        label = values.decode('utf-8', errors='replace') if isinstance(values, bytes) else values
+                        if idx != 0:
+                            label = None
+                    else:
+                        label = str(values[idx])
+                except (IndexError, TypeError):
+                    pass
+                if label is not None:
+                    break
+        if label is not None:
+            break
+    if isinstance(label, (str, bytes)):
+        label = label.decode('utf-8', errors='replace') if isinstance(label, bytes) else label
+    if not label:
+        label = f'Root_{int(root_index) + 1}'
+    elif re.search(rf'\broot[_ ]?{int(root_index) + 1}\b', label, re.IGNORECASE) is None:
+        label = f'{label} [root {int(root_index) + 1}]'
+
+    spin = getattr(root_solver, 'spin', None)
+    mult = abs(int(spin)) + 1 if spin is not None else int(default_mult)
+
+    irrep = None
+    for owner, idx in ((solver, int(root_index)), (root_solver, int(local_root))):
+        for attr in ('state_irreps', 'root_irreps', 'state_wfnsym', 'root_wfnsym'):
+            values = getattr(owner, attr, None)
+            if values is not None:
+                try:
+                    if isinstance(values, (str, bytes)):
+                        irrep = values.decode('utf-8', errors='replace') if isinstance(values, bytes) else values
+                        if idx != 0:
+                            irrep = None
+                    else:
+                        irrep = values[idx]
+                except (IndexError, TypeError):
+                    pass
+                if irrep is not None:
+                    break
+        if irrep is not None:
+            break
+    if irrep is None:
+        irrep = getattr(root_solver, 'wfnsym', None)
+    if irrep is None:
+        irrep_id = 1
+        symmetry = None
+    else:
+        try:
+            if isinstance(irrep, str):
+                irrep_id = int(symm.irrep_name2id(mol.groupname, irrep)) + 1
+            else:
+                irrep_id = int(irrep) + 1
+        except (AttributeError, KeyError, TypeError, ValueError):
+            irrep_id = 1
+        if isinstance(irrep, bytes):
+            symmetry = irrep.decode('utf-8', errors='replace')
+        elif isinstance(irrep, str):
+            symmetry = irrep
+        else:
+            try:
+                symmetry = str(symm.irrep_id2name(mol.groupname, int(irrep)))
+            except (AttributeError, KeyError, TypeError, ValueError):
+                symmetry = None
+
+    status_owner = calculation if calculation is not None else solver
+    convergence = getattr(status_owner, 'converged', None)
+    if convergence is None:
+        convergence = getattr(root_solver, 'converged', None)
+    if convergence is None:
+        converged = False
+        data_status = 'Convergence status was not reported by PySCF'
+    else:
+        convergence_values = np.asarray(convergence)
+        if convergence_values.ndim > 0:
+            if convergence_values.size > int(root_index):
+                convergence = convergence_values[int(root_index)]
+            elif convergence_values.size > int(local_root):
+                convergence = convergence_values[int(local_root)]
+        converged = bool(convergence)
+        data_status = None if converged else 'PySCF reports that this state did not converge'
+
+    if weight is None:
+        has_ensemble_id = False
+        ensemble_id = 0
+        ensemble_member = False
+        ensemble_label = None
+    else:
+        has_ensemble_id = True
+        ensemble_id = 0
+        ensemble_member = True
+        ensemble_label = 'PySCF state average'
+
+    native_spin = getattr(root_solver, 'spin', None)
+    if native_spin is None:
+        spin_sector = getattr(calculation, 'kramers_mode', None)
+        if spin_sector is not None:
+            spin_sector = str(spin_sector)
+    else:
+        spin_sector = f'2S={int(native_spin)}'
+
+    return {
+        'state_idx': int(state_index),
+        'state_id': int(root_index),
+        'producer': 'PySCF',
+        'method': type(calculation if calculation is not None else solver).__name__,
+        'native_root': int(root_index),
+        'native_root_index_base': 0,
+        'native_root_resolved': True,
+        'has_native_root': True,
+        'symmetry': symmetry,
+        'spin_sector': spin_sector,
+        'mult': max(1, mult),
+        'has_multiplicity': True,
+        'irrep_id': max(1, irrep_id),
+        'weight': 0.0 if weight is None else float(weight),
+        'has_ensemble_weight': weight is not None,
+        'has_ensemble_id': has_ensemble_id,
+        'ensemble_id': ensemble_id,
+        'ensemble_label': ensemble_label,
+        'has_ensemble_member': True,
+        'ensemble_member': ensemble_member,
+        'energy': float(energy),
+        'has_energy': True,
+        'label': label,
+        'solved': True,
+        'converged': converged,
+        'selected': False,
+        'data_status': data_status,
+    }
+
+
+def _write_state_ensemble(g_rdm, state_ensemble):
+    if not state_ensemble:
+        return
+    gens = g_rdm.create_group('state_ensemble')
+    gens.create_dataset('state_count', data=np.int32(len(state_ensemble)))
+    gens.create_dataset('state_index', data=np.asarray([int(s['state_idx']) - 1 for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('multiplicity', data=np.asarray([int(s['mult']) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('irrep', data=np.asarray([int(s.get('irrep_id', 1)) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('weight', data=np.asarray([float(s['weight']) for s in state_ensemble], dtype=np.float64))
+    gens.create_dataset('has_ensemble_weight', data=np.asarray([int(bool(s.get('has_ensemble_weight', True))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('energy_hartree', data=np.asarray([float(s['energy']) for s in state_ensemble], dtype=np.float64))
+    _put_str_array(gens, 'label', [str(s['label']) for s in state_ensemble], min_len=64)
+    gens.create_dataset('state_id', data=np.asarray([int(s.get('state_id', s['state_idx'] - 1)) for s in state_ensemble], dtype=np.int64))
+    gens.create_dataset('native_root', data=np.asarray([int(s.get('native_root', s['state_idx'] - 1)) for s in state_ensemble], dtype=np.int64))
+    gens.create_dataset('native_root_index_base', data=np.asarray([int(s.get('native_root_index_base', 0)) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('native_root_resolved', data=np.asarray([int(bool(s.get('native_root_resolved', True))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('has_native_root', data=np.asarray([int(bool(s.get('has_native_root', s.get('native_root') is not None))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('has_ensemble_id', data=np.asarray([int(bool(s.get('has_ensemble_id', s.get('ensemble_id') is not None))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('ensemble_id', data=np.asarray([int(s.get('ensemble_id', 0)) for s in state_ensemble], dtype=np.int64))
+    gens.create_dataset('has_ensemble_member', data=np.asarray([int(bool(s.get('has_ensemble_member', False))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('ensemble_member', data=np.asarray([int(bool(s.get('ensemble_member', False))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('has_multiplicity', data=np.asarray([int(bool(s.get('has_multiplicity', s.get('mult') is not None))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('has_spin_projection', data=np.asarray([int(bool(s.get('has_spin_projection', False))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('spin_projection', data=np.asarray([float(s.get('spin_projection', 0.0)) for s in state_ensemble], dtype=np.float64))
+    gens.create_dataset('has_energy', data=np.asarray([int(bool(s.get('has_energy', s.get('energy') is not None))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('solved', data=np.asarray([int(bool(s.get('solved', True))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('converged', data=np.asarray([int(bool(s.get('converged', True))) for s in state_ensemble], dtype=np.int32))
+    gens.create_dataset('selected', data=np.asarray([int(bool(s.get('selected', False))) for s in state_ensemble], dtype=np.int32))
+    _put_str_array(gens, 'producer', [str(s.get('producer') or '') for s in state_ensemble], min_len=32)
+    _put_str_array(gens, 'method', [str(s.get('method') or '') for s in state_ensemble], min_len=64)
+    _put_str_array(gens, 'symmetry', [str(s.get('symmetry') or '') for s in state_ensemble], min_len=64)
+    _put_str_array(gens, 'spin_sector', [str(s.get('spin_sector') or '') for s in state_ensemble], min_len=64)
+    _put_str_array(gens, 'ensemble_label', [str(s.get('ensemble_label') or '') for s in state_ensemble], min_len=64)
+    _put_str_array(gens, 'data_status', [str(s.get('data_status') or '') for s in state_ensemble], min_len=128)
+
+
+def _build_scalar_rdm_archive(
+    ext_mo_prim, state_ensemble, state_rdms, active_2rdms, n_electrons, model,
+    is_spinor=False, bind_wfx_orbitals=True, include_primary_link=False,
+):
+    states = [dict(s) for s in (state_ensemble or ())]
+    observed_indices = sorted({int(b['state_idx']) for b in (state_rdms or ())})
+    observed_indices.extend(
+        int(s['state_idx']) for s in (active_2rdms or {}).get('states', ())
+        if int(s['state_idx']) not in observed_indices
+    )
+    if not states:
+        for state_index in observed_indices:
+            states.append({
+                'state_idx': state_index,
+                'state_id': state_index - 1,
+                'producer': 'PySCF',
+                'method': str(model),
+                'has_native_root': False,
+                'has_ensemble_id': False,
+                'has_ensemble_member': True,
+                'ensemble_member': False,
+                'has_multiplicity': False,
+                'has_spin_projection': False,
+                'has_energy': False,
+                'has_ensemble_weight': False,
+                'solved': True,
+                'converged': False,
+                'selected': False,
+                'data_status': 'Solver state metadata was not supplied by the PySCF adapter',
+            })
+    state_by_ordinal = {int(s['state_idx']): s for s in states}
+    if len(state_by_ordinal) != len(states):
+        raise ValueError('Duplicate PySCF state ordinal in RDM archive')
+    state_ids = [int(s.get('state_id', int(s['state_idx']) - 1)) for s in states]
+    if any(sid < 0 for sid in state_ids) or len(set(state_ids)) != len(state_ids):
+        raise ValueError('PySCF state IDs must be unique nonnegative int64 values')
+
+    roots = []
+    maps = []
+    wfx_binding_id = None
+    tensors = []
+    links = []
+    coverage = []
+    if ext_mo_prim is not None:
+        coefficients = np.asarray(ext_mo_prim, dtype=np.complex128)
+        if coefficients.ndim != 2 or not np.all(np.isfinite(coefficients)):
+            raise ValueError('Invalid PySCF extended MO coefficients for RDM basis map')
+        n_parent, n_mo = map(int, coefficients.shape)
+        ao_id = 'pyscf_unrolled_primitive_basis'
+        mo_id = 'pyscf_extended_mo_basis'
+        roots.append({'basis_id': ao_id, 'n_functions': n_parent})
+        maps.append({
+            'basis_id': mo_id,
+            'parent_basis_id': ao_id,
+            'state_id': -1,
+            'n_parent_functions': n_parent,
+            'n_functions': n_mo,
+            'coefficients_real': np.ascontiguousarray(np.real(coefficients)).ravel(),
+            'coefficients_imag': (
+                np.ascontiguousarray(np.imag(coefficients)).ravel()
+                if np.any(np.imag(coefficients) != 0.0) else None
+            ),
+            'active_to_parent': None,
+        })
+        orbital_basis_id = mo_id
+        wfx_binding_id = mo_id
+    else:
+        orbital_basis_id = None
+        n_mo = 0
+
+    rdm_blocks = list(state_rdms or ())
+    for block in rdm_blocks:
+        matrix = np.asarray(block['rdm'])
+        if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+            raise ValueError('PySCF rank-1 RDM must be square')
+        if orbital_basis_id is None:
+            n_mo = int(matrix.shape[0])
+            orbital_basis_id = 'pyscf_molecular_orbital_basis'
+            roots.append({'basis_id': orbital_basis_id, 'n_functions': n_mo})
+        if matrix.shape != (n_mo, n_mo):
+            raise ValueError('PySCF rank-1 RDM extent does not match its MO basis')
+        state_ordinal = int(block['state_idx'])
+        state = state_by_ordinal.get(state_ordinal)
+        if state is None:
+            raise ValueError(f'PySCF rank-1 RDM references missing state ordinal {state_ordinal}')
+        state_id = int(state.get('state_id', state_ordinal - 1))
+        kind = str(block['kind'])
+        values = np.asarray(matrix, dtype=np.complex128)
+        actual_trace = complex(np.trace(values))
+        has_expected = kind in ('CI_UNRELAXED', 'DHF') and not is_spinor
+        expected = complex(float(n_electrons), 0.0) if has_expected else 0.0j
+        verified = has_expected and abs(actual_trace - expected) <= 1.0e-10 * max(1.0, abs(expected))
+        record_id = len(tensors)
+        tensors.append({
+            'record_id': record_id,
+            'bra_state_id': state_id,
+            'ket_state_id': state_id,
+            'rank': 1,
+            'dimensions': [n_mo, n_mo],
+            'species_by_axis': ['electron', 'electron'],
+            'basis_by_axis': [orbital_basis_id, orbital_basis_id],
+            'spin_component_by_axis': [None, None],
+            'density_kind': kind,
+            'normalization': 'ordered_particle_counting',
+            'basis_scope': 'projected_component' if is_spinor else 'full_basis',
+            'representation': (
+                'large_component_scalar_projection' if is_spinor else
+                ('complex' if np.iscomplexobj(matrix) and np.any(np.imag(values) != 0.0) else 'real')
+            ),
+            'index_convention': 'aim.rdm.normal_ordered.v1',
+            'source_index_convention': None,
+            'source_axis_permutation': None,
+            'metric_convention': 'orthonormal_delta',
+            'label': f'{model} {kind} electron 1-RDM',
+            'has_trace': True,
+            'trace': [actual_trace.real, actual_trace.imag],
+            'has_expected_trace': has_expected,
+            'expected_trace': [expected.real, expected.imag],
+            'trace_tolerance': 1.0e-10,
+            'trace_verified': bool(verified),
+            'real_values': np.ascontiguousarray(np.real(values)).ravel(),
+            'imag_values': np.ascontiguousarray(np.imag(values)).ravel() if np.any(np.imag(values) != 0.0) else None,
+        })
+        links.append({
+            'state_id': state_id, 'record_id': record_id, 'rank': 1,
+            'density_kind': kind, 'wfx_ordinal': state_ordinal, 'storage': 'RDM_BLOCK',
+        })
+        coverage.append({
+            'state_id': state_id, 'rank': 1,
+            'species_by_leg': ['electron'], 'density_kind': kind,
+            'status': 'AVAILABLE',
+        })
+
+    present_rank1 = {
+        (int(record['bra_state_id']), str(record['density_kind']))
+        for record in tensors if int(record['rank']) == 1
+    }
+    for state in states:
+        state_id = int(state.get('state_id', int(state['state_idx']) - 1))
+        for kind in ('CI_UNRELAXED', 'ZVEC_RELAXED'):
+            if (state_id, kind) not in present_rank1:
+                coverage.append({
+                    'state_id': state_id, 'rank': 1,
+                    'species_by_leg': ['electron'], 'density_kind': kind,
+                    'status': 'NOT_EXPORTED',
+                    'reason': f'PySCF exporter did not supply a {kind} rank-1 RDM',
+                })
+
+    active_states = (active_2rdms or {}).get('states', ())
+    active_indices = [int(i) - 1 for i in (active_2rdms or {}).get('act_idx', ())]
+    active_basis_id = None
+    if active_states:
+        if orbital_basis_id is None:
+            raise ValueError('Active 2-RDM requires a resolvable MO basis')
+        if not active_indices or min(active_indices) < 0 or len(set(active_indices)) != len(active_indices):
+            raise ValueError('Invalid active MO map for PySCF 2-RDM')
+        if max(active_indices) >= n_mo:
+            raise ValueError('Active MO map exceeds PySCF MO basis extent')
+        active_basis_id = 'pyscf_active_mo_basis'
+        selector = np.zeros((n_mo, len(active_indices)), dtype=np.float64)
+        selector[active_indices, np.arange(len(active_indices))] = 1.0
+        maps.append({
+            'basis_id': active_basis_id,
+            'parent_basis_id': orbital_basis_id,
+            'state_id': -1,
+            'n_parent_functions': n_mo,
+            'n_functions': len(active_indices),
+            'coefficients_real': selector.ravel(),
+            'coefficients_imag': None,
+            'active_to_parent': np.asarray(active_indices, dtype=np.uint64),
+        })
+    active_state_ids = set()
+    for block in active_states:
+        state_ordinal = int(block['state_idx'])
+        state = state_by_ordinal.get(state_ordinal)
+        if state is None:
+            raise ValueError(f'PySCF rank-2 RDM references missing state ordinal {state_ordinal}')
+        state_id = int(state.get('state_id', state_ordinal - 1))
+        source = np.asarray(block['rdm2'], dtype=np.complex128)
+        expected_shape = (len(active_indices),) * 4
+        if source.shape != expected_shape or not np.all(np.isfinite(source)):
+            raise ValueError('PySCF active 2-RDM extent or values are invalid')
+        canonical = np.ascontiguousarray(source.transpose(0, 2, 1, 3))
+        trace_value = complex(np.einsum('pqpq->', canonical))
+        state_1rdm = next(
+            (np.asarray(item['rdm']) for item in rdm_blocks
+             if int(item['state_idx']) == state_ordinal and str(item['kind']) == 'CI_UNRELAXED'),
+            None,
+        )
+        active_electrons = None
+        if state_1rdm is not None and state_1rdm.shape == (n_mo, n_mo):
+            active_electrons = float(np.trace(state_1rdm[np.ix_(active_indices, active_indices)]).real)
+        has_expected = active_electrons is not None
+        expected = complex(active_electrons * (active_electrons - 1.0), 0.0) if has_expected else 0.0j
+        verified = has_expected and abs(trace_value - expected) <= 1.0e-9 * max(1.0, abs(expected))
+        record_id = len(tensors)
+        basis_scope = 'full_basis' if len(active_indices) == n_mo else 'active_space'
+        tensors.append({
+            'record_id': record_id,
+            'bra_state_id': state_id,
+            'ket_state_id': state_id,
+            'rank': 2,
+            'dimensions': [len(active_indices)] * 4,
+            'species_by_axis': ['electron'] * 4,
+            'basis_by_axis': [active_basis_id] * 4,
+            'spin_component_by_axis': [None] * 4,
+            'density_kind': 'CI_UNRELAXED',
+            'normalization': 'ordered_particle_counting',
+            'basis_scope': basis_scope,
+            'representation': 'complex' if np.any(np.imag(canonical) != 0.0) else 'real',
+            'index_convention': 'aim.rdm.normal_ordered.v1',
+            'source_index_convention': 'pyscf_chemist_order',
+            'source_axis_permutation': [0, 2, 1, 3],
+            'metric_convention': 'orthonormal_delta',
+            'label': f'{model} CI_UNRELAXED electron-electron active 2-RDM',
+            'has_trace': True,
+            'trace': [trace_value.real, trace_value.imag],
+            'has_expected_trace': has_expected,
+            'expected_trace': [expected.real, expected.imag],
+            'trace_tolerance': 1.0e-9,
+            'trace_verified': bool(verified),
+            'real_values': np.ascontiguousarray(np.real(canonical)).ravel(),
+            'imag_values': np.ascontiguousarray(np.imag(canonical)).ravel() if np.any(np.imag(canonical) != 0.0) else None,
+        })
+        links.append({
+            'state_id': state_id, 'record_id': record_id, 'rank': 2,
+            'density_kind': 'CI_UNRELAXED', 'wfx_ordinal': state_ordinal, 'storage': 'RDM_BLOCK',
+        })
+        coverage.append({
+            'state_id': state_id, 'rank': 2,
+            'species_by_leg': ['electron', 'electron'], 'density_kind': 'CI_UNRELAXED',
+            'status': 'AVAILABLE' if basis_scope == 'full_basis' else 'ACTIVE_SPACE_ONLY',
+        })
+        active_state_ids.add(state_id)
+
+    for state in states:
+        state_id = int(state.get('state_id', int(state['state_idx']) - 1))
+        if state_id not in active_state_ids:
+            coverage.append({
+                'state_id': state_id, 'rank': 2,
+                'species_by_leg': ['electron', 'electron'],
+                'density_kind': 'CI_UNRELAXED', 'status': 'NOT_EXPORTED',
+                'reason': 'PySCF exporter did not supply a state-specific pair RDM',
+            })
+
+    if include_primary_link:
+        selected_states = [state for state in states if bool(state.get('selected', False))]
+        if len(selected_states) > 1:
+            raise ValueError('PySCF WFX payload cannot link multiple selected states')
+        if selected_states:
+            selected_id = int(selected_states[0].get('state_id', int(selected_states[0]['state_idx']) - 1))
+            links.append({
+                'state_id': selected_id, 'record_id': -1, 'rank': 1,
+                'density_kind': 'PRIMARY_ORBITALS', 'wfx_ordinal': 1,
+                'storage': 'PRIMARY_ORBITALS',
+            })
+
+    if not states and not tensors:
+        return {}
+
+    return {
+        'states': states,
+        'links': links,
+        'basis_roots': roots,
+        'basis_maps': maps,
+        'tensors': tensors,
+        'coverage': coverage,
+        'wfx_orbital_basis_id': wfx_binding_id if bind_wfx_orbitals else None,
+    }
+
+
+def _write_generic_rdm_archive_h5(g_rdm, archive):
+    if not archive or not any(archive.get(key) for key in ('states', 'tensors', 'basis_roots', 'basis_maps', 'coverage')):
+        return
+    g_rdm.create_dataset('schema_version', data=np.int32(1))
+    g_states = g_rdm.create_group('state_catalog')
+    g_tensors = g_rdm.create_group('tensors')
+    g_roots = g_rdm.create_group('basis_roots')
+    g_maps = g_rdm.create_group('basis_maps')
+    g_coverage = g_rdm.create_group('coverage')
+    states = list(archive.get('states', ()))
+    tensors = list(archive.get('tensors', ()))
+    roots = list(archive.get('basis_roots', ()))
+    maps = list(archive.get('basis_maps', ()))
+    coverage = list(archive.get('coverage', ()))
+    links = list(archive.get('links', ()))
+    for group, count in ((g_states, len(states)), (g_tensors, len(tensors)), (g_roots, len(roots)),
+                         (g_maps, len(maps)), (g_coverage, len(coverage))):
+        group.attrs['record_count'] = np.int64(count)
+    for ordinal, state in enumerate(states):
+        sid = int(state['state_id'])
+        group = g_states.create_group(f'state_{ordinal:020d}')
+        has_root = bool(state.get('has_native_root', state.get('native_root') is not None))
+        has_ensemble_id = bool(state.get('has_ensemble_id', state.get('ensemble_id') is not None))
+        has_member = bool(state.get('has_ensemble_member', state.get('ensemble_member') is not None))
+        has_mult = bool(state.get('has_multiplicity', state.get('mult') is not None))
+        has_spin_projection = bool(state.get('has_spin_projection', state.get('spin_projection') is not None))
+        has_energy = bool(state.get('has_energy', state.get('energy') is not None))
+        has_weight = bool(state.get('has_ensemble_weight', state.get('weight') is not None))
+        for name, value in (
+            ('state_id', sid), ('has_native_root', has_root), ('has_ensemble_id', has_ensemble_id),
+            ('has_ensemble_member', has_member), ('has_multiplicity', has_mult),
+            ('has_spin_projection', has_spin_projection), ('has_energy', has_energy),
+            ('has_ensemble_weight', has_weight), ('solved', state.get('solved', False)),
+            ('converged', state.get('converged', False)), ('selected', state.get('selected', False)),
+        ):
+            group.create_dataset(name, data=np.int32(value) if name != 'state_id' else np.int64(value))
+        for name in ('producer', 'method', 'symmetry', 'spin_sector', 'label', 'ensemble_label', 'data_status'):
+            value = state.get(name)
+            if value is not None and str(value):
+                _put_str_scalar(group, name, str(value))
+        if has_root:
+            group.create_dataset('native_root', data=np.int64(state['native_root']))
+            group.create_dataset('root_index_base', data=np.int32(state.get('native_root_index_base', state.get('root_index_base', 0))))
+            group.create_dataset('root_resolved', data=np.int32(bool(state.get('native_root_resolved', state.get('root_resolved', True)))))
+        if has_ensemble_id:
+            group.create_dataset('ensemble_id', data=np.int64(state['ensemble_id']))
+        if has_member:
+            group.create_dataset('ensemble_member', data=np.int32(bool(state['ensemble_member'])))
+        if has_mult:
+            group.create_dataset('multiplicity', data=np.int32(state['mult']))
+        if has_spin_projection:
+            group.create_dataset('spin_projection', data=np.float64(state['spin_projection']))
+        if has_energy:
+            group.create_dataset('energy_hartree', data=np.float64(state['energy']))
+        if has_weight:
+            group.create_dataset('ensemble_weight', data=np.float64(state.get('weight', state.get('ensemble_weight'))))
+        state_links = [link for link in links if int(link['state_id']) == sid]
+        glinks = group.create_group('links')
+        glinks.attrs['record_count'] = np.int64(len(state_links))
+        for index, link in enumerate(state_links):
+            glink = glinks.create_group(f'link_{index:020d}')
+            glink.create_dataset('state_id', data=np.int64(link['state_id']))
+            glink.create_dataset('record_id', data=np.int64(link['record_id']))
+            glink.create_dataset('rank', data=np.int64(link['rank']))
+            glink.create_dataset('wfx_ordinal', data=np.int32(link['wfx_ordinal']))
+            _put_str_scalar(glink, 'density_kind', str(link['density_kind']))
+            _put_str_scalar(glink, 'storage', str(link['storage']))
+    for ordinal, root in enumerate(roots):
+        group = g_roots.create_group(f'root_{ordinal:020d}')
+        _put_str_scalar(group, 'basis_id', str(root['basis_id']))
+        group.create_dataset('n_functions', data=np.int64(root['n_functions']))
+    for ordinal, basis_map in enumerate(maps):
+        group = g_maps.create_group(f'map_{ordinal:020d}')
+        _put_str_scalar(group, 'basis_id', str(basis_map['basis_id']))
+        _put_str_scalar(group, 'parent_basis_id', str(basis_map['parent_basis_id']))
+        group.create_dataset('state_id', data=np.int64(basis_map.get('state_id', -1)))
+        group.create_dataset('n_parent_functions', data=np.int64(basis_map['n_parent_functions']))
+        group.create_dataset('n_functions', data=np.int64(basis_map['n_functions']))
+        group.create_dataset('has_imag', data=np.int32(basis_map.get('coefficients_imag') is not None))
+        group.create_dataset('has_active_to_parent', data=np.int32(basis_map.get('active_to_parent') is not None))
+        shape = (int(basis_map['n_parent_functions']), int(basis_map['n_functions']))
+        real = np.asarray(basis_map['coefficients_real'], dtype=np.float64).reshape(shape)
+        if not np.all(np.isfinite(real)):
+            raise ValueError('Non-finite PySCF basis map coefficient')
+        group.create_dataset('coefficients_real', data=real)
+        if basis_map.get('coefficients_imag') is not None:
+            imag = np.asarray(basis_map['coefficients_imag'], dtype=np.float64).reshape(shape)
+            if not np.all(np.isfinite(imag)):
+                raise ValueError('Non-finite PySCF basis map imaginary coefficient')
+            group.create_dataset('coefficients_imag', data=imag)
+        if basis_map.get('active_to_parent') is not None:
+            group.create_dataset('active_to_parent', data=np.asarray(basis_map['active_to_parent'], dtype=np.int64))
+    if archive.get('wfx_orbital_basis_id') is not None:
+        _put_str_scalar(g_maps, 'wfx_orbital_basis_id', str(archive['wfx_orbital_basis_id']))
+    for ordinal, record in enumerate(tensors):
+        group = g_tensors.create_group(f'record_{ordinal:020d}')
+        for name, value in (
+            ('record_id', record['record_id']), ('bra_state_id', record['bra_state_id']),
+            ('ket_state_id', record['ket_state_id']), ('rank', record['rank']),
+            ('n_axes', len(record['dimensions'])), ('value_count', len(record['real_values'])),
+        ):
+            group.create_dataset(name, data=np.int64(value))
+        for name in ('density_kind', 'normalization', 'basis_scope', 'representation',
+                     'index_convention', 'metric_convention'):
+            _put_str_scalar(group, name, str(record[name]))
+        for name in ('source_index_convention', 'label'):
+            value = record.get(name)
+            if value is not None and str(value):
+                _put_str_scalar(group, name, str(value))
+        dims = np.asarray(record['dimensions'], dtype=np.int64)
+        group.create_dataset('dimensions', data=dims)
+        for axis in range(len(dims)):
+            ax = group.create_group(f'axis_{axis:020d}')
+            ax.create_dataset('axis_ordinal', data=np.int32(axis))
+            ax.create_dataset('dimension', data=np.int64(dims[axis]))
+            _put_str_scalar(ax, 'species', str(record['species_by_axis'][axis]))
+            _put_str_scalar(ax, 'basis_id', str(record['basis_by_axis'][axis]))
+            spin_component = record['spin_component_by_axis'][axis]
+            if spin_component is not None:
+                _put_str_scalar(ax, 'spin_component', str(spin_component))
+        permutation = record.get('source_axis_permutation')
+        group.create_dataset('has_source_axis_permutation', data=np.int32(permutation is not None))
+        if permutation is not None:
+            group.create_dataset('source_axis_permutation', data=np.asarray(permutation, dtype=np.int64))
+        real = np.asarray(record['real_values'], dtype=np.float64).ravel()
+        if real.size != int(np.prod(dims, dtype=np.int64)) or not np.all(np.isfinite(real)):
+            raise ValueError('PySCF RDM real tensor has invalid extent or non-finite values')
+        group.create_dataset('has_imag', data=np.int32(record.get('imag_values') is not None))
+        group.create_dataset('real_values', data=real)
+        if record.get('imag_values') is not None:
+            imag = np.asarray(record['imag_values'], dtype=np.float64).ravel()
+            if imag.size != real.size or not np.all(np.isfinite(imag)):
+                raise ValueError('PySCF RDM imaginary tensor has invalid extent or non-finite values')
+            group.create_dataset('imag_values', data=imag)
+        for name in ('has_trace', 'has_expected_trace', 'trace_verified'):
+            group.create_dataset(name, data=np.int32(bool(record.get(name, False))))
+        group.create_dataset('trace_tolerance', data=np.float64(record.get('trace_tolerance', 0.0)))
+        for name, key in (('trace_real', 'trace'), ('expected_trace_real', 'expected_trace')):
+            pair = record.get(key, (0.0, 0.0))
+            group.create_dataset(name, data=np.float64(pair[0]))
+        for name, key in (('trace_imag', 'trace'), ('expected_trace_imag', 'expected_trace')):
+            pair = record.get(key, (0.0, 0.0))
+            group.create_dataset(name, data=np.float64(pair[1]))
+    for ordinal, item in enumerate(coverage):
+        group = g_coverage.create_group(f'coverage_{ordinal:020d}')
+        group.create_dataset('state_id', data=np.int64(item['state_id']))
+        group.create_dataset('rank', data=np.int64(item['rank']))
+        group.create_dataset('species_count', data=np.int64(len(item['species_by_leg'])))
+        _put_str_scalar(group, 'density_kind', str(item['density_kind']))
+        _put_str_scalar(group, 'status', str(item['status']))
+        if item.get('reason') is not None:
+            _put_str_scalar(group, 'reason', str(item['reason']))
+        for leg, species in enumerate(item['species_by_leg']):
+            gl = group.create_group(f'species_leg_{leg:020d}')
+            gl.create_dataset('leg_ordinal', data=np.int32(leg))
+            _put_str_scalar(gl, 'species', str(species))
 
 
 def write_aimh5(

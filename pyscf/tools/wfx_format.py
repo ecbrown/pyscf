@@ -554,6 +554,7 @@ def write_wfx(
     core_mo_energy=None,
     occ_tol=1e-14,
     relativistic_spinor=None,
+    rdm_archive=None,
     edf_primitives=None,
     nuclear_charges_override=None,
     pair_density_unavailable=False,
@@ -984,6 +985,9 @@ def write_wfx(
         if relativistic_spinor is not None:
             _write_relativistic_spinor_blocks(fout, relativistic_spinor)
 
+        if rdm_archive is not None:
+            _write_generic_rdm_archive(fout, rdm_archive)
+
         fout.write('<End of WFX File>\n')
 
     return filename
@@ -1069,6 +1073,327 @@ def _parse_contracted_shell_archive(sections, n_atoms, tag_prefix='AIM Basis She
     }
 
 
+def _parse_generic_rdm_archive(sections):
+    '''Parse the state, basis, tensor, link and coverage extension fail-closed.'''
+    def blocks(body, tag):
+        return [m.group(1) for m in re.finditer(
+            rf'<{re.escape(tag)}>(.*?)</{re.escape(tag)}>', body, re.DOTALL
+        )]
+
+    def values(body, tag):
+        return [m.group(1).strip() for m in re.finditer(
+            rf'<{re.escape(tag)}>(.*?)</{re.escape(tag)}>', body, re.DOTALL
+        )]
+
+    def one(body, tag, required=False):
+        found = values(body, tag)
+        if len(found) > 1 or (required and len(found) != 1):
+            raise ValueError(f'Invalid multiplicity for WFX RDM tag {tag!r}')
+        return found[0] if found else None
+
+    def flag(body, tag):
+        raw = one(body, tag, required=True)
+        value = int(raw)
+        if value not in (0, 1):
+            raise ValueError(f'Invalid boolean WFX RDM tag {tag!r}')
+        return bool(value)
+
+    def optional(body, has_tag, value_tag, cast):
+        has_value = flag(body, has_tag)
+        raw = one(body, value_tag, required=has_value)
+        if not has_value and raw is not None:
+            raise ValueError(f'{value_tag} is present while {has_tag} is false')
+        return cast(raw) if has_value else None
+
+    catalog = sections.get('AIM RDM State Catalog')
+    roots_maps = sections.get('AIM RDM Basis Maps')
+    tensor_body = sections.get('AIM RDM Tensor Blocks')
+    coverage_body = sections.get('AIM RDM Coverage')
+    if not any(x is not None for x in (catalog, roots_maps, tensor_body, coverage_body)):
+        return None
+
+    states = []
+    links = []
+    for body in blocks(catalog or '', 'AIM State Identity Record'):
+        state_id = int(one(body, 'AIM State ID', required=True))
+        if state_id < 0:
+            raise ValueError('Physical WFX state IDs must be nonnegative')
+        state = {
+            'state_id': state_id,
+            'producer': one(body, 'AIM Producer'),
+            'method': one(body, 'AIM Method'),
+            'has_native_root': flag(body, 'AIM Has Native Root'),
+            'symmetry': one(body, 'AIM State Symmetry'),
+            'spin_sector': one(body, 'AIM State Spin Sector'),
+            'has_multiplicity': flag(body, 'AIM Has State Multiplicity'),
+            'has_spin_projection': flag(body, 'AIM Has State Spin Projection'),
+            'label': one(body, 'AIM State Label'),
+            'has_energy': flag(body, 'AIM Has State Energy'),
+            'has_ensemble_id': flag(body, 'AIM Has Ensemble ID'),
+            'ensemble_label': one(body, 'AIM Ensemble Label'),
+            'has_ensemble_member': flag(body, 'AIM Has Ensemble Member'),
+            'has_ensemble_weight': flag(body, 'AIM Has Ensemble Weight'),
+            'solved': flag(body, 'AIM State Solved'),
+            'converged': flag(body, 'AIM State Converged'),
+            'selected': flag(body, 'AIM State Selected'),
+            'data_status': one(body, 'AIM State Data Status'),
+        }
+        root = optional(body, 'AIM Has Native Root', 'AIM Native Root', int)
+        root_base = one(body, 'AIM Native Root Index Base')
+        root_resolved = one(body, 'AIM Native Root Resolved')
+        if state['has_native_root']:
+            if root_base is None or root_resolved is None:
+                raise ValueError('WFX native root must include its source index base and resolution flag')
+            state['native_root'] = root
+            state['native_root_index_base'] = int(root_base)
+            state['native_root_resolved'] = bool(int(root_resolved))
+        elif root_base is not None or root_resolved is not None:
+            raise ValueError('WFX native-root metadata is present while its Has flag is false')
+        state['multiplicity'] = optional(body, 'AIM Has State Multiplicity', 'AIM State Multiplicity', int)
+        state['mult'] = state['multiplicity']
+        state['spin_projection'] = optional(body, 'AIM Has State Spin Projection', 'AIM State Spin Projection', float)
+        state['energy'] = optional(body, 'AIM Has State Energy', 'AIM State Energy Hartree', float)
+        state['ensemble_id'] = optional(body, 'AIM Has Ensemble ID', 'AIM Ensemble ID', int)
+        state['ensemble_weight'] = optional(body, 'AIM Has Ensemble Weight', 'AIM Ensemble Weight', float)
+        member_raw = one(body, 'AIM Ensemble Member', required=state['has_ensemble_member'])
+        if not state['has_ensemble_member'] and member_raw is not None:
+            raise ValueError('WFX ensemble membership value is present while its Has flag is false')
+        state['ensemble_member'] = bool(int(member_raw)) if member_raw is not None else None
+        state['weight'] = state['ensemble_weight']
+        for text_value in (state['energy'], state['spin_projection'], state['ensemble_weight']):
+            if text_value is not None and not np.isfinite(float(text_value)):
+                raise ValueError('Non-finite optional WFX state value')
+        if state['ensemble_weight'] is not None and state['ensemble_weight'] < 0.0:
+            raise ValueError('Negative WFX ensemble weight')
+        if state['converged'] and not state['solved']:
+            raise ValueError('WFX state cannot be converged unless it is solved')
+        for link_body in blocks(body, 'AIM RDM Block Link'):
+            record_id = int(one(link_body, 'AIM RDM Record ID', required=True))
+            rank = int(one(link_body, 'AIM RDM Rank', required=True))
+            ordinal = int(one(link_body, 'AIM WFX State Ordinal', required=True))
+            density_kind = one(link_body, 'AIM Density Kind', required=True)
+            storage = one(link_body, 'AIM RDM Storage', required=True)
+            if record_id < -1 or rank < 0 or ordinal < 1 or storage not in ('RDM_BLOCK', 'PRIMARY_ORBITALS', 'METADATA_ONLY'):
+                raise ValueError('Invalid WFX RDM state link')
+            links.append({
+                'state_id': state_id, 'record_id': record_id, 'rank': rank,
+                'density_kind': density_kind, 'wfx_ordinal': ordinal, 'storage': storage,
+            })
+        states.append(state)
+    state_ids = [state['state_id'] for state in states]
+    if len(set(state_ids)) != len(state_ids):
+        raise ValueError('Duplicate WFX RDM state ID')
+    if sum(bool(state['selected']) for state in states) > 1:
+        raise ValueError('WFX RDM catalog has multiple selected states')
+
+    roots = []
+    maps = []
+    if roots_maps is not None:
+        for body in blocks(roots_maps, 'AIM RDM Basis Root'):
+            root = {
+                'basis_id': one(body, 'AIM RDM Basis ID', required=True),
+                'n_functions': int(one(body, 'AIM RDM Basis Function Count', required=True)),
+            }
+            if root['n_functions'] <= 0:
+                raise ValueError('Invalid WFX canonical basis function count')
+            roots.append(root)
+        for body in blocks(roots_maps, 'AIM RDM Basis Map'):
+            basis_id = one(body, 'AIM RDM Basis ID', required=True)
+            parent_id = one(body, 'AIM RDM Parent Basis ID', required=True)
+            state_id = int(one(body, 'AIM State ID', required=True))
+            n_parent = int(one(body, 'AIM RDM Parent Function Count', required=True))
+            n_functions = int(one(body, 'AIM RDM Function Count', required=True))
+            real_values = _parse_floats(one(body, 'AIM RDM Coefficients Real', required=True))
+            imag_tag = one(body, 'AIM RDM Coefficients Imag')
+            imag_values = _parse_floats(imag_tag) if imag_tag is not None else None
+            active_tag = one(body, 'AIM Active-to-Parent Map')
+            active_map = _parse_ints(active_tag).astype(np.uint64) if active_tag is not None else None
+            extent = n_parent * n_functions
+            if state_id < -1 or n_parent <= 0 or n_functions <= 0 or real_values.size != extent:
+                raise ValueError('Invalid WFX RDM basis-map extent')
+            if imag_values is not None and imag_values.size != extent:
+                raise ValueError('Invalid WFX complex basis-map extent')
+            if active_map is not None and (
+                active_map.size != n_functions or np.any(active_map >= n_parent)
+            ):
+                raise ValueError('Invalid WFX active-to-parent map')
+            if (not np.all(np.isfinite(real_values)) or
+                    (imag_values is not None and not np.all(np.isfinite(imag_values)))):
+                raise ValueError('Non-finite WFX RDM basis map')
+            if state_id >= 0 and state_id not in state_ids:
+                raise ValueError('WFX RDM basis map references an unknown state')
+            maps.append({
+                'basis_id': basis_id, 'parent_basis_id': parent_id, 'state_id': state_id,
+                'n_parent_functions': n_parent, 'n_functions': n_functions,
+                'coefficients_real': real_values, 'coefficients_imag': imag_values,
+                'active_to_parent': active_map,
+            })
+    orbital_basis_id = sections.get('AIM RDM WFX Orbital Basis ID')
+    orbital_basis_id = orbital_basis_id.strip() if orbital_basis_id is not None else None
+
+    basis_sizes = {root['basis_id']: int(root['n_functions']) for root in roots}
+    if len(basis_sizes) != len(roots):
+        raise ValueError('Duplicate WFX RDM basis-root ID')
+    for basis_map in maps:
+        if basis_map['basis_id'] in basis_sizes or basis_map['parent_basis_id'] not in basis_sizes:
+            raise ValueError('Unresolved or duplicate WFX RDM basis-map parent')
+        if basis_sizes[basis_map['parent_basis_id']] != basis_map['n_parent_functions']:
+            raise ValueError('WFX RDM basis-map parent extent mismatch')
+        basis_sizes[basis_map['basis_id']] = basis_map['n_functions']
+    if len({basis_map['basis_id'] for basis_map in maps}) != len(maps):
+        raise ValueError('Duplicate WFX RDM basis-map ID')
+    if orbital_basis_id is not None and orbital_basis_id not in {basis_map['basis_id'] for basis_map in maps}:
+        raise ValueError('WFX orbital basis binding must resolve to a basis-map ID')
+
+    tensors = []
+    for body in blocks(tensor_body or '', 'AIM RDM Tensor Block'):
+        record_id = int(one(body, 'AIM RDM Record ID', required=True))
+        bra_id = int(one(body, 'AIM Bra State ID', required=True))
+        ket_id = int(one(body, 'AIM Ket State ID', required=True))
+        rank = int(one(body, 'AIM RDM Rank', required=True))
+        dimensions = _parse_ints(' '.join(values(body, 'AIM RDM Axis Dimension')))
+        species = values(body, 'AIM RDM Species Axis')
+        basis_ids = values(body, 'AIM RDM Basis Axis')
+        spin_tags = values(body, 'AIM RDM Spin Component Axis')
+        if rank < 0 or len(dimensions) != 2 * rank or len(species) != 2 * rank or len(basis_ids) != 2 * rank:
+            raise ValueError('Invalid WFX RDM axis metadata extent')
+        if spin_tags and len(spin_tags) != 2 * rank:
+            raise ValueError('Invalid WFX RDM spin-axis metadata extent')
+        spin = [tag or None for tag in spin_tags] if spin_tags else [None] * (2 * rank)
+        source_perm_tag = one(body, 'AIM RDM Source Axis Permutation')
+        source_perm = _parse_ints(source_perm_tag).astype(np.uint64) if source_perm_tag is not None else None
+        if source_perm is not None and (
+            source_perm.size != 2 * rank or sorted(source_perm.tolist()) != list(range(2 * rank))
+        ):
+            raise ValueError('Invalid WFX source-axis permutation')
+        real_values = _parse_floats(one(body, 'AIM RDM Real Values', required=True))
+        imag_tag = one(body, 'AIM RDM Imag Values')
+        imag_values = _parse_floats(imag_tag) if imag_tag is not None else None
+        expected_extent = 1
+        max_extent = int(np.iinfo(np.intp).max)
+        for dimension in dimensions:
+            dimension = int(dimension)
+            if dimension <= 0 or expected_extent > max_extent // dimension:
+                raise ValueError('WFX RDM tensor extent overflows the host index range')
+            expected_extent *= dimension
+        if (record_id < 0 or not all(str(x).strip() for x in species + basis_ids) or
+                real_values.size != expected_extent or
+                (imag_values is not None and imag_values.size != expected_extent)):
+            raise ValueError('Invalid WFX RDM tensor extent')
+        if not np.all(np.isfinite(real_values)) or (imag_values is not None and not np.all(np.isfinite(imag_values))):
+            raise ValueError('Non-finite WFX RDM tensor values')
+        for basis_id, dimension in zip(basis_ids, dimensions):
+            if basis_id not in basis_sizes or basis_sizes[basis_id] != int(dimension):
+                raise ValueError('WFX RDM tensor axis basis ID or extent does not resolve')
+        has_trace = flag(body, 'AIM RDM Has Trace')
+        has_expected = flag(body, 'AIM RDM Has Expected Trace')
+        trace_tag = one(body, 'AIM RDM Trace')
+        expected_tag = one(body, 'AIM RDM Expected Trace')
+        trace = _parse_floats(trace_tag) if trace_tag is not None else None
+        expected_trace = _parse_floats(expected_tag) if expected_tag is not None else None
+        if has_trace != (trace is not None) or (trace is not None and trace.size != 2):
+            raise ValueError('WFX RDM trace presence mismatch')
+        if has_expected != (expected_trace is not None) or (expected_trace is not None and expected_trace.size != 2):
+            raise ValueError('WFX expected RDM trace presence mismatch')
+        index_convention = one(body, 'AIM RDM Index Convention', True)
+        normalization = one(body, 'AIM RDM Normalization', True)
+        metric_convention = one(body, 'AIM RDM Metric Convention', True)
+        if index_convention != 'aim.rdm.normal_ordered.v1':
+            raise ValueError('Unsupported WFX RDM canonical index convention')
+        if not normalization.strip() or not metric_convention.strip():
+            raise ValueError('WFX RDM normalization and metric convention are required')
+        trace_tolerance = float(one(body, 'AIM RDM Trace Tolerance', True))
+        trace_verified = flag(body, 'AIM RDM Trace Verified')
+        if not np.isfinite(trace_tolerance) or trace_tolerance < 0.0:
+            raise ValueError('Invalid WFX RDM trace tolerance')
+        tensors.append({
+            'record_id': record_id, 'bra_state_id': bra_id, 'ket_state_id': ket_id, 'rank': rank,
+            'dimensions': dimensions.tolist(), 'species_by_axis': species, 'basis_by_axis': basis_ids,
+            'spin_component_by_axis': spin, 'density_kind': one(body, 'AIM RDM Density Kind', True),
+            'normalization': normalization,
+            'basis_scope': one(body, 'AIM RDM Basis Scope', True),
+            'representation': one(body, 'AIM RDM Representation', True),
+            'index_convention': index_convention,
+            'source_index_convention': one(body, 'AIM RDM Source Index Convention'),
+            'source_axis_permutation': source_perm,
+            'metric_convention': metric_convention,
+            'label': one(body, 'AIM RDM Label'), 'has_trace': has_trace,
+            'trace': trace.tolist() if trace is not None else None,
+            'has_expected_trace': has_expected,
+            'expected_trace': expected_trace.tolist() if expected_trace is not None else None,
+            'trace_tolerance': trace_tolerance,
+            'trace_verified': trace_verified,
+            'real_values': real_values, 'imag_values': imag_values,
+        })
+    if len({record['record_id'] for record in tensors}) != len(tensors):
+        raise ValueError('Duplicate WFX RDM record ID')
+    for record in tensors:
+        if record['bra_state_id'] not in state_ids or record['ket_state_id'] not in state_ids:
+            raise ValueError('WFX RDM tensor references an unknown state')
+
+    coverage = []
+    status_tokens = {'AVAILABLE', 'ACTIVE_SPACE_ONLY', 'APPROXIMATE', 'UNAVAILABLE', 'NOT_EXPORTED', 'NOT_APPLICABLE'}
+    for body in blocks(coverage_body or '', 'AIM RDM Coverage Record'):
+        item = {
+            'state_id': int(one(body, 'AIM State ID', True)),
+            'rank': int(one(body, 'AIM RDM Rank', True)),
+            'species_by_leg': values(body, 'AIM RDM Species Leg'),
+            'density_kind': one(body, 'AIM Density Kind', True),
+            'status': one(body, 'AIM RDM Coverage Status', True),
+            'reason': one(body, 'AIM RDM Coverage Reason'),
+        }
+        if item['state_id'] not in state_ids or item['rank'] < 0 or len(item['species_by_leg']) != item['rank']:
+            raise ValueError('Invalid WFX RDM coverage key')
+        if item['status'] not in status_tokens:
+            raise ValueError('Invalid WFX RDM coverage status')
+        coverage.append(item)
+
+    record_by_id = {int(record['record_id']): record for record in tensors}
+    state_by_id = {int(state['state_id']): state for state in states}
+    for link in links:
+        if link['state_id'] not in state_by_id:
+            raise ValueError('WFX RDM link references unknown state')
+        if link['storage'] == 'RDM_BLOCK':
+            record = record_by_id.get(link['record_id'])
+            if (record is None or int(record['rank']) != link['rank'] or
+                    record['density_kind'] != link['density_kind'] or
+                    record['bra_state_id'] != link['state_id']):
+                raise ValueError('WFX RDM_BLOCK link does not resolve to its exact tensor')
+        elif link['record_id'] != -1:
+            raise ValueError('WFX metadata or primary link must use record ID -1')
+        if link['storage'] == 'PRIMARY_ORBITALS' and not state_by_id[link['state_id']]['selected']:
+            raise ValueError('WFX primary-orbital link state must be marked selected')
+    if len({(link['state_id'], link['rank'], link['density_kind'], link['wfx_ordinal'], link['storage']) for link in links}) != len(links):
+        raise ValueError('Duplicate WFX RDM block link')
+    primary_links = [link for link in links if link['storage'] == 'PRIMARY_ORBITALS']
+    if len(primary_links) > 1 or any(
+        link['record_id'] != -1 or link['rank'] != 1 or link['density_kind'] != 'PRIMARY_ORBITALS'
+        for link in primary_links
+    ):
+        raise ValueError('Invalid WFX primary-orbital link')
+    coverage_keys = [
+        (item['state_id'], item['rank'], tuple(item['species_by_leg']), item['density_kind'])
+        for item in coverage
+    ]
+    if len(set(coverage_keys)) != len(coverage_keys):
+        raise ValueError('Duplicate WFX RDM coverage key')
+    for item in coverage:
+        matches = [record for record in tensors if (
+            record['bra_state_id'] == item['state_id'] and record['rank'] == item['rank'] and
+            record['density_kind'] == item['density_kind'] and
+            record['species_by_axis'][:item['rank']] == item['species_by_leg']
+        )]
+        if item['status'] in ('AVAILABLE', 'ACTIVE_SPACE_ONLY', 'APPROXIMATE') and not matches:
+            raise ValueError('WFX RDM coverage claims available data without a tensor')
+        if item['status'] in ('UNAVAILABLE', 'NOT_EXPORTED', 'NOT_APPLICABLE') and matches:
+            raise ValueError('WFX RDM coverage marks present tensor as absent')
+
+    return {
+        'states': states, 'links': links, 'basis_roots': roots, 'basis_maps': maps,
+        'tensors': tensors, 'coverage': coverage, 'wfx_orbital_basis_id': orbital_basis_id,
+    }
+
+
 def _parse_mo_prim_section(body, nprim):
     '''Parse <MO Number> i </MO Number> blocks into an (nprim, nmo) float array.'''
     # Split on <MO Number> ... </MO Number>
@@ -1112,6 +1437,10 @@ def read_wfx(filename):
         'Kramers Transition Spinor 1-RDMs',
         'Kramers State Specific Active 2-RDMs',
         'X2C Picture Change Density',
+        'AIM RDM State Catalog',
+        'AIM RDM Basis Maps',
+        'AIM RDM Tensor Blocks',
+        'AIM RDM Coverage',
         'AIM Results Summary',
         'AIM Critical Points',
         'AIM Atomic Basins',
@@ -1408,6 +1737,25 @@ def read_wfx(filename):
 
     data['relativistic_spinor'] = _parse_relativistic_spinor_sections(sections, nprim)
     data['aim_results'] = read_aim_results(content)
+
+    data['rdm_archive'] = _parse_generic_rdm_archive(sections)
+    if data['rdm_archive'] is not None:
+        archive = data['rdm_archive']
+        orbital_basis_id = archive.get('wfx_orbital_basis_id')
+        matching = [m for m in archive['basis_maps'] if m['basis_id'] == orbital_basis_id]
+        extended_mos = data.get('ext_mo_prim_coeff')
+        if orbital_basis_id is None or len(matching) != 1 or extended_mos is None:
+            archive['wfx_orbital_basis_bound'] = False
+        else:
+            basis_map = matching[0]
+            coeff = np.asarray(basis_map['coefficients_real'], dtype=np.float64).reshape(
+                int(basis_map['n_parent_functions']), int(basis_map['n_functions'])
+            )
+            imag = basis_map.get('coefficients_imag')
+            archive['wfx_orbital_basis_bound'] = bool(
+                coeff.shape == extended_mos.shape and np.array_equal(coeff, extended_mos) and
+                (imag is None or not np.any(np.asarray(imag) != 0.0))
+            )
 
     return data
 
@@ -2912,6 +3260,180 @@ def _write_complex_matrix_block(fout, mat_complex):
     fout.write('<Imag Part>\n')
     _write_matrix_lines(fout, np.imag(mc), per_line=5)
     fout.write('</Imag Part>\n')
+
+
+def _write_generic_rdm_archive(fout, archive):
+    '''Write the state-resolved RDM extension using CONVENTIONS.md §4.9 tags.'''
+    states = archive.get('states', ())
+    links = archive.get('links', ())
+    roots = archive.get('basis_roots', ())
+    maps = archive.get('basis_maps', ())
+    tensors = archive.get('tensors', ())
+    coverage = archive.get('coverage', ())
+
+    def text(tag, value):
+        if value is not None:
+            fout.write(f'<{tag}>\n {value}\n</{tag}>\n')
+
+    def integer(tag, value):
+        fout.write(f'<{tag}>\n {int(value)}\n</{tag}>\n')
+
+    def real(tag, value):
+        fout.write(f'<{tag}>\n {float(value):.17e}\n</{tag}>\n')
+
+    def reals(tag, values):
+        _write_float_block(fout, tag, values, per_line=5, fmt='%.17e')
+
+    if states:
+        fout.write('<AIM RDM State Catalog>\n')
+        for state in states:
+            sid = int(state['state_id'])
+            if sid < 0:
+                raise ValueError('Physical state IDs must be nonnegative')
+            fout.write('<AIM State Identity Record>\n')
+            integer('AIM State ID', sid)
+            text('AIM Producer', state.get('producer'))
+            text('AIM Method', state.get('method'))
+            has_root = bool(state.get('has_native_root', state.get('native_root') is not None))
+            integer('AIM Has Native Root', has_root)
+            if has_root:
+                integer('AIM Native Root', state['native_root'])
+                integer('AIM Native Root Index Base', state.get('native_root_index_base', state.get('root_index_base', 0)))
+                integer('AIM Native Root Resolved', state.get('native_root_resolved', state.get('root_resolved', 1)))
+            text('AIM State Symmetry', state.get('symmetry'))
+            text('AIM State Spin Sector', state.get('spin_sector'))
+            has_mult = bool(state.get('has_multiplicity', state.get('multiplicity') is not None))
+            integer('AIM Has State Multiplicity', has_mult)
+            if has_mult:
+                integer('AIM State Multiplicity', state.get('multiplicity', state.get('mult')))
+            has_projection = bool(state.get('has_spin_projection', state.get('spin_projection') is not None))
+            integer('AIM Has State Spin Projection', has_projection)
+            if has_projection:
+                real('AIM State Spin Projection', state['spin_projection'])
+            text('AIM State Label', state.get('label'))
+            has_energy = bool(state.get('has_energy', state.get('energy') is not None))
+            integer('AIM Has State Energy', has_energy)
+            if has_energy:
+                real('AIM State Energy Hartree', state['energy'])
+            has_ensemble_id = bool(state.get('has_ensemble_id', state.get('ensemble_id') is not None))
+            integer('AIM Has Ensemble ID', has_ensemble_id)
+            if has_ensemble_id:
+                integer('AIM Ensemble ID', state['ensemble_id'])
+            text('AIM Ensemble Label', state.get('ensemble_label'))
+            has_member = bool(state.get('has_ensemble_member', state.get('ensemble_member') is not None))
+            integer('AIM Has Ensemble Member', has_member)
+            if has_member:
+                integer('AIM Ensemble Member', state['ensemble_member'])
+            has_weight = bool(state.get('has_ensemble_weight', state.get('ensemble_weight') is not None))
+            integer('AIM Has Ensemble Weight', has_weight)
+            if has_weight:
+                real('AIM Ensemble Weight', state.get('ensemble_weight', state.get('weight')))
+            integer('AIM State Solved', state.get('solved', 0))
+            integer('AIM State Converged', state.get('converged', 0))
+            integer('AIM State Selected', state.get('selected', 0))
+            text('AIM State Data Status', state.get('data_status'))
+            for link in links:
+                if int(link['state_id']) != sid:
+                    continue
+                fout.write('<AIM RDM Block Link>\n')
+                integer('AIM RDM Record ID', link['record_id'])
+                integer('AIM RDM Rank', link['rank'])
+                text('AIM Density Kind', link['density_kind'])
+                integer('AIM WFX State Ordinal', link['wfx_ordinal'])
+                text('AIM RDM Storage', link['storage'])
+                fout.write('</AIM RDM Block Link>\n')
+            fout.write('</AIM State Identity Record>\n')
+        fout.write('</AIM RDM State Catalog>\n')
+
+    if roots or maps:
+        fout.write('<AIM RDM Basis Maps>\n')
+        for root in roots:
+            fout.write('<AIM RDM Basis Root>\n')
+            text('AIM RDM Basis ID', root['basis_id'])
+            integer('AIM RDM Basis Function Count', root['n_functions'])
+            fout.write('</AIM RDM Basis Root>\n')
+        for basis_map in maps:
+            fout.write('<AIM RDM Basis Map>\n')
+            text('AIM RDM Basis ID', basis_map['basis_id'])
+            text('AIM RDM Parent Basis ID', basis_map['parent_basis_id'])
+            integer('AIM State ID', basis_map.get('state_id', -1))
+            integer('AIM RDM Parent Function Count', basis_map['n_parent_functions'])
+            integer('AIM RDM Function Count', basis_map['n_functions'])
+            reals('AIM RDM Coefficients Real', basis_map['coefficients_real'])
+            if basis_map.get('coefficients_imag') is not None:
+                reals('AIM RDM Coefficients Imag', basis_map['coefficients_imag'])
+            if basis_map.get('active_to_parent') is not None:
+                _write_int_block(fout, 'AIM Active-to-Parent Map', basis_map['active_to_parent'], per_line=8)
+            fout.write('</AIM RDM Basis Map>\n')
+        fout.write('</AIM RDM Basis Maps>\n')
+    if archive.get('wfx_orbital_basis_id') is not None:
+        text('AIM RDM WFX Orbital Basis ID', archive['wfx_orbital_basis_id'])
+
+    if tensors:
+        fout.write('<AIM RDM Tensor Blocks>\n')
+        for record in tensors:
+            fout.write('<AIM RDM Tensor Block>\n')
+            integer('AIM RDM Record ID', record['record_id'])
+            integer('AIM Bra State ID', record['bra_state_id'])
+            integer('AIM Ket State ID', record['ket_state_id'])
+            integer('AIM RDM Rank', record['rank'])
+            dimensions = [int(x) for x in record['dimensions']]
+            species = record['species_by_axis']
+            basis_ids = record['basis_by_axis']
+            spin = record.get('spin_component_by_axis', [None] * len(dimensions))
+            if not (len(species) == len(basis_ids) == len(spin) == len(dimensions) == 2 * int(record['rank'])):
+                raise ValueError('RDM axis metadata extent does not equal 2*rank')
+            for s, b, sp, dim in zip(species, basis_ids, spin, dimensions):
+                text('AIM RDM Species Axis', s)
+                text('AIM RDM Basis Axis', b)
+                if any(spin):
+                    text('AIM RDM Spin Component Axis', sp or '')
+                integer('AIM RDM Axis Dimension', dim)
+            for key, tag in (
+                ('density_kind', 'AIM RDM Density Kind'),
+                ('normalization', 'AIM RDM Normalization'),
+                ('basis_scope', 'AIM RDM Basis Scope'),
+                ('representation', 'AIM RDM Representation'),
+                ('index_convention', 'AIM RDM Index Convention'),
+                ('source_index_convention', 'AIM RDM Source Index Convention'),
+                ('metric_convention', 'AIM RDM Metric Convention'),
+                ('label', 'AIM RDM Label'),
+            ):
+                text(tag, record.get(key))
+            permutation = record.get('source_axis_permutation')
+            if permutation is not None:
+                _write_int_block(fout, 'AIM RDM Source Axis Permutation', permutation, per_line=8)
+            has_trace = bool(record.get('has_trace', record.get('trace') is not None))
+            has_expected = bool(record.get('has_expected_trace', record.get('expected_trace') is not None))
+            integer('AIM RDM Has Trace', has_trace)
+            if has_trace:
+                trace = record['trace']
+                reals('AIM RDM Trace', [float(trace[0]), float(trace[1])])
+            integer('AIM RDM Has Expected Trace', has_expected)
+            if has_expected:
+                expected = record['expected_trace']
+                reals('AIM RDM Expected Trace', [float(expected[0]), float(expected[1])])
+            real('AIM RDM Trace Tolerance', record.get('trace_tolerance', 1e-10))
+            integer('AIM RDM Trace Verified', record.get('trace_verified', 0))
+            reals('AIM RDM Real Values', record['real_values'])
+            if record.get('imag_values') is not None:
+                reals('AIM RDM Imag Values', record['imag_values'])
+            fout.write('</AIM RDM Tensor Block>\n')
+        fout.write('</AIM RDM Tensor Blocks>\n')
+
+    if coverage:
+        fout.write('<AIM RDM Coverage>\n')
+        for item in coverage:
+            fout.write('<AIM RDM Coverage Record>\n')
+            integer('AIM State ID', item['state_id'])
+            integer('AIM RDM Rank', item['rank'])
+            for species in item['species_by_leg']:
+                text('AIM RDM Species Leg', species)
+            text('AIM Density Kind', item['density_kind'])
+            text('AIM RDM Coverage Status', item['status'])
+            text('AIM RDM Coverage Reason', item.get('reason'))
+            fout.write('</AIM RDM Coverage Record>\n')
+        fout.write('</AIM RDM Coverage>\n')
 
 
 def _write_relativistic_spinor_blocks(fout, rel):
