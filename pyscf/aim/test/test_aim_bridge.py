@@ -371,6 +371,27 @@ class TestPySCFAIMBridge(unittest.TestCase):
                 self.assertEqual(data_ks['operator_record']['xc_functional'], 'pbe')
 
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_four_component_export_is_a_spinor_file_and_handle_rows_round_trip(self):
+        mol = gto.M(atom='He 0 0 0', unit='Bohr', basis='6-31g', verbose=0)
+        mf = scf.DHF(mol).set(conv_tol=1e-10).run()
+        with AIM(mf) as handle, tempfile.TemporaryDirectory() as td:
+            spinor = os.path.join(td, 'he_spinor.wfx')
+            handle.export_wfx(spinor)
+            text = open(spinor, encoding='utf-8').read()
+            self.assertIn('<Relativistic Hamiltonian>', text)
+            self.assertIn('<AIM Two-Electron Integral Classes>', text)
+            self.assertIn('<AIM Native Energy Terms>', text)
+            # the scalar loader refuses a spinor file and says which reader takes it
+            with self.assertRaisesRegex(RuntimeError, 'aim run --in-wfx'):
+                AIM.from_file(spinor)
+            # the channel rows of the in-memory handle remain reachable and load again
+            rows = os.path.join(td, 'he_rows.wfx')
+            handle.export_wfx(rows, handle_rows=True)
+            self.assertNotIn('<Relativistic Hamiltonian>', open(rows, encoding='utf-8').read())
+            again = AIM.from_file(rows).integrate_basins(compute_bie=False)
+            self.assertAlmostEqual(again['sum_N'], 2.0, delta=0.02)
+
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_libaim_abi_and_keith_1_to_84_wfx3(self):
         # the loaded library must be the one the vendored header declares
         self.assertEqual(get_version(), _bundle_header_version())

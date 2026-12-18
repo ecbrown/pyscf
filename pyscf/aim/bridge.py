@@ -1056,8 +1056,12 @@ class AIM:
             ctypes.byref(stat_c),
         )
         if not ptr or int(stat_c.value) != AIM_OK:
+            hint = ''
+            if int(stat_c.value) == AIM_ERR_UNSUPPORTED:
+                hint = ('; a four-component (spinor) file is read by the aim command line '
+                        '(aim run --in-wfx or --in-h5), not by this scalar loader')
             raise RuntimeError(
-                f'aim_wfn_load_file({path!r}) failed, {_status_text(int(stat_c.value))}'
+                f'aim_wfn_load_file({path!r}) failed, {_status_text(int(stat_c.value))}{hint}'
             )
         self._ptr = ptr
         self.file_format = int(fmt_c.value)
@@ -2097,9 +2101,14 @@ class AIM:
     # Lossless AIM-WFX-3.0, AIM HDF5 & Wide-WFN Export
     # -----------------------------------------------------------------------
 
-    def export_wfx(self, filename, title=None):
+    def export_wfx(self, filename, title=None, handle_rows=False):
         '''Export this wavefunction to an ``AIM-WFX-3.0`` file with exact bit-level
         primitive, RDM, `<EDF>`, and `<Active 2-RDMs>` parity against in-memory ``libaim``.
+
+        A four-component SCF state is written as a spinor file with its operator record, state
+        catalog and RDM archive (the file the ``aim`` command line reads; the scalar
+        :meth:`from_file` refuses it).  ``handle_rows=True`` writes instead the channel rows of the
+        in-memory libaim handle, which :meth:`from_file` reads back but which carry no operator.
         '''
         path = os.fspath(filename)
         if self._wfx_export_bundle is not None:
@@ -2115,7 +2124,7 @@ class AIM:
                 str(getattr(item, 'basis_kind', '')).lower() == '4c'
                 for item in source_items if item is not None
             )
-            if is_four_component and len(source_items) == 1:
+            if is_four_component and len(source_items) == 1 and not handle_rows:
                 # libaim writes the channel rows of its handle, not the spinor file: write the
                 # four-component state itself, with its operator, state catalog and RDM archive
                 return wfx_format.write_wfx(path, source_items[0], state=self.state, title=title)
