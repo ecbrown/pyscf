@@ -1479,6 +1479,9 @@ class AIM:
     def _init_from_krgasscf(self, mc, state, use_2rdm, restore_ecp_edf, edf_primitives):
         mol = mc.mol
         self.mol = mol
+        if not mc.converged:
+            warnings.warn(f'AIM: this {type(mc).__name__} calculation did not converge; its orbitals and CI '
+                          'vectors are analysed as they are', RuntimeWarning, stacklevel=3)
         atomic_Z, edf = self._resolve_nuclear_charges_and_edf(mol, restore_ecp_edf, edf_primitives)
         coords = mol.atom_coords()
 

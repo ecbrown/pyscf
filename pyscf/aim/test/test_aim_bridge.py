@@ -618,6 +618,18 @@ B    I
         self.assertGreater(rows[12.00]['e_bie_1rdm'] - rows[12.00]['e_bie_2rdm'], 0.40)
 
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_unconverged_krgasscf_is_analysed_with_a_warning(self):
+        mf = scf.X2C(gto.M(atom='Cl 0 0 0; H 0 0 2.4086', unit='Bohr', basis='sto-3g', verbose=0))
+        mf.conv_tol = 1e-12
+        mf.kernel()
+        mc = KRGASSCF(mf, [3, 1, 1], [5, 7, 8], [6, 8, 8], ncore=5, nroots=3)
+        mc.max_cycle_macro = 1
+        mc.kernel()
+        self.assertFalse(mc.converged)
+        with self.assertWarnsRegex(RuntimeWarning, 'KRGASSCF calculation did not converge'):
+            AIM(mc)
+
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_krgasscf_scf_fci_relativistic_and_ecp_edf(self):
         mol_b2 = gto.M(
             atom='B 0 0 -1.535; B 0 0 1.535',
