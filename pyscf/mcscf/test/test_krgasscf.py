@@ -483,12 +483,10 @@ def test_gas_restriction_matches_independent_determinant_ci(tmp_path):
 
 def test_dirac_wfx_interoperability_when_available():
     '''5. Verify read_wfx & verify_wfx_spinor_orthonormality on DIRAC 4c/X2C WFX files.'''
-    dirac_4c = (
-        '/run/media/ecbrown/wd20t/ecbrown/Google Drive/Documents/Mathematics/'
-        'Geometric Algebra/Response/Benchmarks/DIRAC/LiH_R3015_STO3G_4cKRMCSCF.wfx'
-    )
-    if not os.path.exists(dirac_4c):
-        pytest.skip('DIRAC reference WFX not present on this machine')
+    dirac_4c = os.environ.get('PYSCF_TEST_DIRAC_LIH_WFX', '')
+    if not os.path.isfile(dirac_4c):
+        pytest.skip('set PYSCF_TEST_DIRAC_LIH_WFX to the WFX file of a DIRAC 4c KRMCSCF '
+                    'run on LiH (R = 3.015 bohr, STO-3G)')
 
     d = read_wfx(dirac_4c)
     chk_sc = verify_wfx_orthonormality(d, atol=1e-13)
