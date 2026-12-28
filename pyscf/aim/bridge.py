@@ -110,6 +110,26 @@ def _warn_ignored_grid(n_theta, n_phi, n_rad):
                       DeprecationWarning, stacklevel=3)
 
 
+AIM_CELL_CLOSURE_LIMIT = 0.01  # electrons
+
+
+class AIMCellClosureError(RuntimeError):
+    '''The atomic basins of a cell do not add up to the electrons of the cell, so no
+    populations are returned.  ``n_sum`` is what the basins hold, ``n_cell`` what
+    the cell has.
+    '''
+
+    def __init__(self, n_sum, n_cell):
+        super().__init__(
+            f'AIM: the basins of the cell hold {n_sum:.6f} electrons and the cell has {n_cell:.6f} '
+            f'(difference {n_sum - n_cell:+.6f}, limit {AIM_CELL_CLOSURE_LIMIT}): the basin boundaries '
+            'of the crystal integration of libaim are wrong for this cell, so no populations are '
+            'returned.  libaim 1.2.0 can take a mirror plane between two equal atoms as the boundary '
+            'of a basin that does not reach it (rock-salt LiH, for one).')
+        self.n_sum = n_sum
+        self.n_cell = n_cell
+
+
 AIM_CP_DEGENERATE = 0
 AIM_CP_ATTRACTOR = 1
 AIM_CP_BOND = 2
@@ -817,6 +837,9 @@ class AIMCrystal:
         ``r_bcp`` is NaN.  libaim 0.0.2 integrates adaptively, so ``n_theta``,
         ``n_phi`` and ``n_rad`` are ignored (kept only so that existing calls
         still run).
+
+        Raises :class:`AIMCellClosureError` when the basins do not hold the electrons
+        of the cell to within 0.01: their populations are then not returned.
         '''
         _warn_ignored_grid(n_theta, n_phi, n_rad)
         dll = _require_libaim()
@@ -831,6 +854,10 @@ class AIMCrystal:
         ))
         if rc != AIM_OK:
             raise RuntimeError(f'aim_crystal_integrate_cell_flat failed, {_status_text(rc)}')
+        n_sum = float(atoms_flat[:, 1].sum())
+        closure = float(summary[0])
+        if not abs(closure) <= AIM_CELL_CLOSURE_LIMIT:
+            raise AIMCellClosureError(n_sum, n_sum - closure)
         atoms = []
         for ia in range(self.n_basis_atoms):
             row = atoms_flat[ia]

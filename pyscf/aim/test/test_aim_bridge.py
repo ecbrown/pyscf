@@ -33,6 +33,7 @@ Comprehensive integration & physics test suite for ``pyscf.aim`` (optional
 '''
 
 import ctypes
+import functools
 import hashlib
 import os
 import re
@@ -63,6 +64,7 @@ from pyscf.tools import wfx_format
 from pyscf.aim import (
     AIM,
     AIMCP,
+    AIMCellClosureError,
     AIMCrystal,
     AIM_FMT_H5,
     AIM_FMT_WFX_3_0,
@@ -289,6 +291,27 @@ def _set_explicit_pair_density(aim_wfn, mc, rdm1_act, rdm2_act=None):
     c_occ = ext_mo_prim.T[:nocc]
     modes = np.array([c_occ.T @ v.reshape(nocc, nocc) @ c_occ for v in vec[:, keep].T])
     aim_wfn._set_cumulant_modes(lam[keep], np.ascontiguousarray(0.5 * (modes + modes.transpose(0, 2, 1))))
+
+
+def _geometry_rocksalt_lih():
+    '''geometry_aim of the primitive cell of rock-salt LiH at a = 7.716 bohr.'''
+    h = 0.5 * 7.716
+    return geometry_aim(
+        [('Li', (0.0, 0.0, 0.0)), ('H', (h, h, h))],
+        lattice=np.array([[0.0, h, h], [h, 0.0, h], [h, h, 0.0]]),
+        unit='Bohr',
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _rocksalt_lih_cell_outcome():
+    '''One integration of that cell (about 40 minutes), for the two tests that need it:
+    (geometry result, cell result or None, AIMCellClosureError or None).'''
+    res = _geometry_rocksalt_lih()
+    try:
+        return res, res.integrate_cell(sym_mode=AIM_SYM_MAXIMAL), None
+    except AIMCellClosureError as err:
+        return res, None, err
 
 
 class TestPySCFAIMBridge(unittest.TestCase):
@@ -742,8 +765,9 @@ B    I
         cr = AIMCrystal.create_rocksalt_lih(7.716, nk_mp=4)
         with self.assertRaisesRegex(RuntimeError, 'status -8'):
             cr.torus_topology()
-        cell = cr.integrate_cell()
-        self.assertTrue(all(np.isnan(atom['r_bcp']) for atom in cell['atoms']))
+        # libaim 1.2.0: these basins hold 4.2977 electrons in a cell of 4, as with the finer mesh
+        with self.assertRaisesRegex(AIMCellClosureError, 'no populations are returned'):
+            cr.integrate_cell()
         cr.close()
 
         with self.assertWarnsRegex(RuntimeWarning, 'hydrogen images'):
@@ -780,18 +804,7 @@ B    I
         self.assertEqual(wire_info['nk'][1], 1)
         self.assertGreater(wire_info['nk'][2], 1)
 
-        a_lih = 7.716
-        h_lih = 0.5 * a_lih
-        lat_lih = np.array([
-            [0.0, h_lih, h_lih],
-            [h_lih, 0.0, h_lih],
-            [h_lih, h_lih, 0.0],
-        ])
-        res_lih = geometry_aim(
-            [('Li', (0.0, 0.0, 0.0)), ('H', (h_lih, h_lih, h_lih))],
-            lattice=lat_lih,
-            unit='Bohr',
-        )
+        res_lih = _geometry_rocksalt_lih()
         self.assertEqual(res_lih.dim_periodic, 3)
         self.assertFalse(res_lih.is_metallic)
         self.assertGreater(res_lih.band_gap_ha, 0.02)
@@ -804,10 +817,6 @@ B    I
         topo_lih = res_lih.torus_topology()
         self.assertEqual(topo_lih['euler'], 0)
 
-        cell_lih_sym = res_lih.integrate_cell(sym_mode=AIM_SYM_MAXIMAL)
-        cell_lih_c1 = res_lih.integrate_cell(sym_mode=AIM_SYM_C1)
-        self.assertGreater(cell_lih_sym['atoms'][0]['q'], 0.70)
-        self.assertLess(abs(cell_lih_sym['atoms'][0]['N'] - cell_lih_c1['atoms'][0]['N']), 8e-3)
         res_lih.close()
 
         a_li = 6.597
@@ -836,6 +845,33 @@ B    I
         self.assertAlmostEqual(cell_li['atoms'][0]['N'], 3.000, delta=3e-3)
         self.assertLess(abs(cell_li['atoms'][0]['L']), 2e-3)
         res_li.close()
+
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_lih_cell_populations_that_do_not_add_up_are_refused(self):
+        '''libaim 1.2.0: the basins of rock-salt LiH hold 4.2977 electrons in a cell of 4 (the
+        Li basin takes a Li-Li mirror plane for its boundary).  The bridge must not return them.'''
+        _, cell, err = _rocksalt_lih_cell_outcome()
+        self.assertIsNone(cell)
+        self.assertIsInstance(err, AIMCellClosureError)
+        self.assertAlmostEqual(err.n_cell, 4.0, delta=1e-9)
+        self.assertAlmostEqual(err.n_sum, 4.297677, delta=1e-3)
+        self.assertIn('4.297677', str(err))
+        self.assertIn('no populations are returned', str(err))
+
+    @unittest.expectedFailure
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_lih_cell_charge_and_symmetry(self):
+        '''Expected to fail: a defect of libaim 1.2.0.  Its Li basin of rock-salt LiH is wrong
+        (q = 0.693, as in 0.0.2), so the test above gets AIMCellClosureError instead of numbers.
+        An integrator independent of libaim's (rays and gradient paths on its density) gives
+        q(Li) = 0.990, the two basins holding 4.0000 electrons.  Once libaim is right this test
+        passes, pytest reports an unexpected success, and the marker goes.'''
+        res, cell_sym, err = _rocksalt_lih_cell_outcome()
+        if err is not None:
+            raise err
+        self.assertGreater(cell_sym['atoms'][0]['q'], 0.70)
+        cell_c1 = res.integrate_cell(sym_mode=AIM_SYM_C1)
+        self.assertLess(abs(cell_sym['atoms'][0]['N'] - cell_c1['atoms'][0]['N']), 8e-3)
 
 
 if __name__ == '__main__':
