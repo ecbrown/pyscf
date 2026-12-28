@@ -1,6 +1,6 @@
-/* Copyright (C) 2026 Eric Brown */
+/* Copyright (C) 2026 Eric C. Brown */
 /*
- * aim_host_basins.c -- host adapter over the public libaim 0.0.2 API.
+ * aim_host_basins.c -- host adapter over the public libaim 1.2.0 API.
  *
  * Integrates every atom by itself with aim_integrate_atom_adaptive_flat and
  * returns each atom's report. Unlike legacy whole-frame calls it converges
@@ -14,6 +14,12 @@
  * compatibility and ignored: every atom is integrated independently without
  * assuming symmetry.
  *
+ * Every row is the basin of its own nucleus. The rule of CONVENTIONS.md K3 for
+ * a nucleus without a density maximum of its own, which `aim run` applies, is
+ * not applied here: no host is assigned (host_basin is 0 in every row), and the
+ * capture ball of such a nucleus fails its check, so the basins are reported as
+ * not converged.
+ *
  * Returns AIM_OK with every output written, also when basins are not converged
  * (*n_unconverged_atoms_out counts them). When compute_bie is asked of a
  * wavefunction whose data do not determine the pair density
@@ -25,10 +31,50 @@
  * SPDX-License-Identifier: MIT
  */
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 #include <aim.h>
+
+#if !AIM_VERSION_AT_LEAST(1, 2, 0)
+#  error "the PySCF AIM bridge needs libaim 1.2.0 or later (aim_atom_result.host_basin)"
+#endif
+
+/* The constants that pyscf/aim/bridge.py repeats. */
+#define SAME(name, value) _Static_assert((name) == (value), #name " differs from pyscf/aim/bridge.py")
+SAME(AIM_KGRID_AUTO, 0);
+SAME(AIM_EXEC_SERIAL, 0);
+SAME(AIM_EXEC_OPENMP, 1);
+SAME(AIM_EXEC_OSTHREAD, 2);
+SAME(AIM_EXEC_CUSTOM, 3);
+SAME(AIM_SYM_C1, 0);
+SAME(AIM_SYM_MAXIMAL, 1);
+SAME(AIM_LINALG_INTERNAL, 0);
+SAME(AIM_LINALG_FETCH, 1);
+SAME(AIM_LINALG_SYSTEM, 2);
+SAME(AIM_FMT_UNKNOWN, 0);
+SAME(AIM_FMT_WFN_CLASSIC, 1);
+SAME(AIM_FMT_WIDE_WFN, 2);
+SAME(AIM_FMT_WFX_1_0, 3);
+SAME(AIM_FMT_PGA_WFX_2_0, 4);
+SAME(AIM_FMT_WFX_3_0, 5);
+SAME(AIM_FMT_H5, 6);
+SAME(AIM_OK, 0);
+SAME(AIM_ERR_ARG, -1);
+SAME(AIM_ERR_NOMEM, -2);
+SAME(AIM_ERR_RANGE, -3);
+SAME(AIM_ERR_IO, -4);
+SAME(AIM_ERR_PARSE, -5);
+SAME(AIM_ERR_CONVERGE, -6);
+SAME(AIM_ERR_UNSUPPORTED, -8);
+SAME(AIM_XC_UNAVAILABLE, 5);
+SAME(AIM_CP_DEGENERATE, 0);
+SAME(AIM_CP_ATTRACTOR, 1);
+SAME(AIM_CP_BOND, 2);
+SAME(AIM_CP_RING, 3);
+SAME(AIM_CP_CAGE, 4);
+#undef SAME
 
 #define HOST_TOL_N    5e-5 /* electrons per atom */
 #define HOST_TOL_E    3e-4 /* hartree per atom */
@@ -48,6 +94,39 @@ AIM_API int32_t aim_host_integrate_basins(
     double *summary_out4,           /* may be NULL */
     double *report_out9,            /* [9 * natom], rows as aim_integrate_atom_adaptive_flat */
     int32_t *n_unconverged_atoms_out);
+
+/* The size and then the offset of every field, in declaration order, of the
+ * structures that pyscf/aim/bridge.py mirrors with ctypes: which = 0 is aim_cp,
+ * which = 1 is aim_atom_result. Returns the number of values written, or
+ * AIM_ERR_ARG for an unknown structure or a short array. */
+AIM_API int32_t aim_host_struct_layout(int32_t which, int64_t *out, int32_t n_out);
+
+int32_t aim_host_struct_layout(int32_t which, int64_t *out, int32_t n_out)
+{
+#define AT(type, field) (int64_t)offsetof(type, field)
+    const int64_t cp[] = {
+        (int64_t)sizeof(aim_cp),
+        AT(aim_cp, xyz), AT(aim_cp, rho), AT(aim_cp, grad_norm), AT(aim_cp, hess_eig),
+        AT(aim_cp, laplacian), AT(aim_cp, krawczyk_radius), AT(aim_cp, rank),
+        AT(aim_cp, signature), AT(aim_cp, type), AT(aim_cp, local_test_passed),
+    };
+    const int64_t atom[] = {
+        (int64_t)sizeof(aim_atom_result),
+        AT(aim_atom_result, atom_index), AT(aim_atom_result, nuclear_charge),
+        AT(aim_atom_result, center), AT(aim_atom_result, N), AT(aim_atom_result, q),
+        AT(aim_atom_result, dipole), AT(aim_atom_result, volume), AT(aim_atom_result, G),
+        AT(aim_atom_result, K), AT(aim_atom_result, L), AT(aim_atom_result, reserved_energy),
+        AT(aim_atom_result, V_BIE), AT(aim_atom_result, E_BIE), AT(aim_atom_result, dV_surf),
+        AT(aim_atom_result, lambda_loc), AT(aim_atom_result, host_basin),
+    };
+#undef AT
+    const int64_t *src = which == 0 ? cp : which == 1 ? atom : NULL;
+    const int32_t n = which == 0 ? (int32_t)(sizeof(cp) / sizeof(cp[0]))
+                                 : (int32_t)(sizeof(atom) / sizeof(atom[0]));
+    if (!src || !out || n_out < n) return AIM_ERR_ARG;
+    memcpy(out, src, (size_t)n * sizeof(*out));
+    return n;
+}
 
 int32_t aim_host_integrate_basins(
     aim_ctx *ctx,

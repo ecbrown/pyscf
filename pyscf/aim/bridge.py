@@ -161,6 +161,7 @@ class AIMAtomResult(ctypes.Structure):
         ('E_BIE', c_double),
         ('dV_surf', c_double),
         ('lambda_loc', c_double),
+        ('host_basin', c_int32),
     ]
 
 
@@ -173,6 +174,30 @@ _p_f64 = POINTER(c_double)
 
 _libaim = None
 _libaim_lock = threading.Lock()
+
+# The oldest release of libaim whose interface the structures above mirror.
+_AIM_MIN_VERSION = (1, 2, 0)
+
+
+def _check_libaim_version(dll):
+    version = (int(dll.aim_version_major()), int(dll.aim_version_minor()), int(dll.aim_version_patch()))
+    if version < _AIM_MIN_VERSION:
+        raise RuntimeError(
+            f'libaim {".".join(map(str, version))} ({dll._name}) is older than '
+            f'{".".join(map(str, _AIM_MIN_VERSION))}; rebuild pyscf/lib with -DENABLE_AIM=ON')
+
+
+def _check_libaim_layout(dll):
+    '''Refuse a ``libaim`` whose structures differ from their ctypes mirrors in size or field
+    offsets: it would write an array of them with another stride than the one read here.'''
+    for which, struct in enumerate((AIMCP, AIMAtomResult)):
+        mirror = [ctypes.sizeof(struct)] + [getattr(struct, name).offset for name, _ in struct._fields_]
+        built = (c_int64 * (len(mirror) + 1))()
+        n = max(int(dll.aim_host_struct_layout(which, built, len(built))), 0)
+        if list(built[:n]) != mirror:
+            raise RuntimeError(
+                f'{struct.__name__} does not mirror the structure of {dll._name} (size and offsets '
+                f'{mirror} here, {list(built[:n])} in the library); rebuild pyscf/lib')
 
 
 def _bind_libaim(dll):
@@ -329,6 +354,8 @@ def _bind_libaim(dll):
         POINTER(AIMAtomResult), _p_i32, _p_f64, _p_f64, _p_f64, _p_i32,
     ]
     dll.aim_host_integrate_basins.restype = c_int32
+    dll.aim_host_struct_layout.argtypes = [c_int32, POINTER(c_int64), c_int32]
+    dll.aim_host_struct_layout.restype = c_int32
 
     # 9. Periodic solids & Auto-k
     dll.aim_select_kgrid_auto.argtypes = [
@@ -379,7 +406,9 @@ def _ensure_libaim():
             dll = lib.load_library('libaim')
         except OSError:
             return None
+        _check_libaim_version(dll)
         _bind_libaim(dll)
+        _check_libaim_layout(dll)
         _libaim = dll
         return _libaim
 
@@ -536,6 +565,7 @@ def _atom_struct_to_dict(ar):
         'E_BIE': float(ar.E_BIE),
         'dV_surf': float(ar.dV_surf),
         'lambda_loc': float(ar.lambda_loc),
+        'host_basin': int(ar.host_basin),
     }
 
 
@@ -1990,12 +2020,18 @@ class AIM:
         '''Integrate zero-flux atomic basins and local 3D punctured-Maxwell basin
         interaction energies (BIE) atom by atom via ``aim_host_integrate_basins``.
 
-        libaim 0.0.2 integrates every basin adaptively to the tolerances of the
-        host adapter (0.00005 electrons and 0.0003 hartree per atom), so the
+        libaim integrates every basin adaptively (since 0.0.2) to the tolerances of
+        the host adapter (0.00005 electrons and 0.0003 hartree per atom), so the
         fixed grids ``n_theta``, ``n_phi`` and ``n_rad`` of libaim 0.0.1 no longer
         exist: the three arguments are ignored (kept only so that existing calls
         still run).  ``sym_mode`` and ``unfold_full_orbit`` are ignored as well.
         ``compute_iqa`` is the deprecated name of ``compute_bie``.
+
+        Every entry of ``atoms`` is the basin of its own nucleus.  A nucleus that has
+        no density maximum of its own lies, by AIM's rule, inside another basin;
+        this call assigns no such host (``host_basin`` is 0 in every entry and is not
+        an assignment) and returns ``converged`` False for such a state.  ``aim run``
+        on the exported file gives the basin table with the host.
 
         The result holds ``E_BIE``/``V_BIE`` per atom, ``sum_E_BIE`` and
         ``bie_available`` (False, with NaN energies, when the data do not determine
@@ -2057,8 +2093,9 @@ class AIM:
         if n_unconv.value:
             bad = [i for i, a in enumerate(atoms) if a.get('converged') is False]
             warnings.warn(
-                f'AIM basin integration did NOT converge for atoms {bad} (0-based); '
-                'their values and the sums are outside tolerance', RuntimeWarning, stacklevel=2)
+                f'AIM basin integration did NOT converge for atoms {bad} (0-based); their values and the '
+                'sums are not certified (a nucleus without its own density maximum also gives this; '
+                '`aim run` on an exported file reports it)', RuntimeWarning, stacklevel=2)
         return {
             'converged': n_unconv.value == 0,
             'n_unconverged_atoms': int(n_unconv.value),

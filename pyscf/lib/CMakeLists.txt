@@ -157,7 +157,7 @@ add_subdirectory(ri)
 add_subdirectory(pbc)
 add_subdirectory(agf2)
 
-option(ENABLE_AIM "Build optional libaim 0.0.2 direct C17 bridge" OFF)
+option(ENABLE_AIM "Build optional libaim 1.2.0 direct C17 bridge" OFF)
 if(ENABLE_AIM)
   add_subdirectory(aim)
 endif()
