@@ -868,7 +868,7 @@ B    I
         self.assertIsInstance(err, AIMCellClosureError)
         self.assertAlmostEqual(err.n_cell, 4.0, delta=1e-9)
         self.assertAlmostEqual(err.n_sum, 4.297677, delta=1e-3)
-        self.assertIn('4.297677', str(err))
+        self.assertIn(f'{err.n_sum:.6f}', str(err))
         self.assertIn('no populations are returned', str(err))
 
     @unittest.expectedFailure
