@@ -706,15 +706,20 @@ B    I
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             res = w.integrate_basins(compute_bie=False)
-        # libaim 0.0.1 was given a deliberately coarse fixed grid (24 x 48 x 40), which could not
-        # converge and raised the RuntimeWarning this test used to expect; libaim 0.0.2 integrates
-        # adaptively, the grid arguments are gone, and both basins converge
-        self.assertEqual([c for c in caught if issubclass(c.category, RuntimeWarning)], [])
+        # H1 carries no electron, so the density has no maximum at its nucleus. AIM 0.0.2 dropped
+        # Gaussian factors below exp(-60), which left a zero density around H1 here, and reported both
+        # basins converged. AIM 1.2.0 keeps the tail of the H0 density: H1 is not an attractor and the
+        # basins are not certified, with the populations unchanged. (`aim run` reports H1 as an
+        # unassigned nucleus of this state.)
+        runtime = [c for c in caught if issubclass(c.category, RuntimeWarning)]
+        self.assertEqual(len(runtime), 1)
+        self.assertIn('did NOT converge for atoms [0, 1]', str(runtime[0].message))
         self.assertEqual(res['n_unique_computed'], 2)
         self.assertAlmostEqual(res['atoms'][0]['N'], 1.0, delta=1e-4)
         self.assertAlmostEqual(res['atoms'][1]['N'], 0.0, delta=1e-4)
         self.assertAlmostEqual(res['sum_N'], 1.0, delta=1e-4)
-        self.assertTrue(res['converged'])
+        self.assertFalse(res['converged'])
+        self.assertEqual(res['n_unconverged_atoms'], 2)
 
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_crystal_cells_refused_or_unclassified_by_libaim(self):
