@@ -1642,6 +1642,9 @@ class KRGASSCF(lib.StreamObject):
                 if gnorm < self.conv_tol_grad and de < eff_etol:
                     self.converged = True
                     break
+            if not self.converged:
+                log.warn('%s not converged after %d macro iterations: E_SA = %.12f, |g_orb| = %.3e',
+                         self.__class__.__name__, self.max_cycle_macro, state_data['e_sa'], gnorm)
 
         # Finalize canonical attributes
         self._U = U
@@ -1767,7 +1770,9 @@ class KRGASSCF(lib.StreamObject):
             if not progressed:
                 break
 
-        sub.converged = True
+        sub.converged = bool(len(G_orb) == 0 or gnorm < self.conv_tol_grad)
+        if not sub.converged:
+            logger.warn(self, 'solve_perturbed_mo: orbitals not converged, |g_orb| = %.3e', gnorm)
         sub._U = U
         sub.mo_coeff = sub._C0 @ U
         sub.e_states = np.asarray(state_data['e_states'], dtype=np.float64)
