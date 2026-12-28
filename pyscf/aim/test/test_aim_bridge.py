@@ -686,11 +686,20 @@ B    I
             )
             self.assertLess(abs(bas_nah['atoms'][0]['N'] - bas_nah_wfx['atoms'][0]['N']), 1e-12)
 
-        aim_geom = geometry_aim('B 0 0 -1.535; B 0 0 1.535', charge=-1, spin=1, unit='Bohr')
+        # libaim's own ROHF does not stop at the symmetric saddle (-45.815363923 Ha): it follows
+        # the negative orbital-Hessian mode to a lower state, which is not inversion symmetric, and
+        # says so
+        with self.assertWarnsRegex(RuntimeWarning, 'symmetry-broken'):
+            aim_geom = geometry_aim('B 0 0 -1.535; B 0 0 1.535', charge=-1, spin=1, unit='Bohr')
         self.assertFalse(aim_geom.cart)
+        self.assertIn('symmetry-broken', aim_geom.scf_flag)
+        self.assertAlmostEqual(aim_geom.scf_energy, -46.157225496, delta=1e-6)
         bas_geom = aim_geom.integrate_basins(compute_bie=False)
-        self.assertAlmostEqual(bas_geom['atoms'][0]['N'], 5.500, delta=0.002)
-        self.assertAlmostEqual(bas_geom['atoms'][1]['N'], 5.500, delta=0.002)
+        self.assertTrue(bas_geom['converged'])
+        pops = sorted(atom['N'] for atom in bas_geom['atoms'])
+        self.assertAlmostEqual(pops[0], 5.4965, delta=0.002)
+        self.assertAlmostEqual(pops[1], 5.5035, delta=0.002)
+        self.assertAlmostEqual(pops[0] + pops[1], 11.0, delta=1e-6)
 
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_asymmetric_density_on_symmetric_frame_is_not_copied(self):

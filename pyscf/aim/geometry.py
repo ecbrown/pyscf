@@ -24,6 +24,7 @@ molecular wavefunctions for :math:`d = 0`.
 '''
 
 import ctypes
+import warnings
 from ctypes import c_double
 import numpy as np
 
@@ -199,6 +200,10 @@ def geometry_aim(
       Builds a tight-nucleus real spherical-harmonic GTO basis (``cart = False``) and solves
       analytical McMurchie-Davidson RHF/ROHF (``aim_wfn_from_geometry``, or PySCF spherical
       GTO SCF when ``use_pyscf_scf=True``), returning a ready-to-integrate :class:`AIM` handle.
+      Its ``scf_flag`` is what ``libaim`` says about the state its own SCF returns (``''`` if
+      nothing), for example that the density breaks a symmetry of the nuclei; a flag is also
+      issued as a ``RuntimeWarning``.  The built-in basis is for trying out the partitioning:
+      use a PySCF wavefunction for chemistry.
     '''
     dll = _require_libaim()
     ctx = AIMContext(backend=backend, n_threads=n_threads)
@@ -274,6 +279,7 @@ def geometry_aim(
         mf.kernel()
         res = AIM(mf, backend=backend, n_threads=n_threads)
         res.scf_energy = float(mf.e_tot)
+        res.scf_flag = ''
         res.cart = False
         return res
 
@@ -300,6 +306,11 @@ def geometry_aim(
                    np.array(coords_bohr, dtype=np.float64).reshape(-1, 3))
     res.scf_energy = float(e_scf.value)
     res.cart = False
+    # what libaim says about the state its own SCF returns, e.g. that it breaks a symmetry of the nuclei
+    flag = dll.aim_wfn_scf_flag(ptr)
+    res.scf_flag = flag.decode() if flag else ''
+    if res.scf_flag:
+        warnings.warn('libaim native SCF: ' + res.scf_flag, RuntimeWarning, stacklevel=2)
     return res
 
 

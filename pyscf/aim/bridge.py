@@ -251,6 +251,9 @@ def _bind_libaim(dll):
     ]
     dll.aim_wfn_from_geometry.restype = c_void_p
 
+    dll.aim_wfn_scf_flag.argtypes = [c_void_p]
+    dll.aim_wfn_scf_flag.restype = ctypes.c_char_p
+
     dll.aim_wfn_set_edf_primitives.argtypes = [
         c_void_p, c_int32, _p_i32, _p_i32, _p_f64, _p_f64,
     ]
