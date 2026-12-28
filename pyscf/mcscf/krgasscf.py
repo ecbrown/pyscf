@@ -2179,6 +2179,7 @@ class KRRASSCF(KRGASSCF):
             weights=weights,
             frozen=frozen,
             spin_multiplet_target=spin_multiplet_target,
+            cvs_core_gas=cvs_core_gas,
         )
         self.ras1_pairs = r1
         self.max_holes = mh
@@ -2222,6 +2223,7 @@ class KRCASSCF(KRGASSCF):
             weights=weights,
             frozen=frozen,
             spin_multiplet_target=spin_multiplet_target,
+            cvs_core_gas=cvs_core_gas,
         )
 
 
