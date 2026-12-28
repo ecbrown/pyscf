@@ -510,8 +510,10 @@ def wfx_to_aimh5(wfx_path, h5_path, mol_id=None, project_title=None):
         g_sys.create_dataset('n_beta_electrons', data=np.int32(data.get('n_beta', 0)))
         g_sys.create_dataset('multiplicity', data=np.int32(data.get('multiplicity', 1)))
         g_sys.create_dataset('n_perturbations', data=np.int32(data.get('n_perturbations', 0)))
-        g_sys.create_dataset('energy_hartree', data=np.float64(data.get('energy_tot', 0.0)))
-        g_sys.create_dataset('virial_ratio', data=np.float64(data.get('virial_ratio', 2.0)))
+        if data.get('energy_tot') is not None:
+            g_sys.create_dataset('energy_hartree', data=np.float64(data['energy_tot']))
+        if data.get('virial_ratio') is not None:
+            g_sys.create_dataset('virial_ratio', data=np.float64(data['virial_ratio']))
         g_sys.create_dataset('is_four_component', data=np.int32(1 if is_4c else 0))
         g_sys.create_dataset('is_spinor', data=np.int32(1 if rel is not None else 0))
         g_sys.create_dataset('is_spin_free', data=np.int32(0 if is_4c else 1))
@@ -1467,7 +1469,7 @@ def _write_pyscf_integrals(g_int, mol, mf_opt=None, include_2e=False, tau=1e-13)
 
 
 def _write_scalar_system(
-    g_sys, mol, *, title_str, model_str, energy_tot, virial_ratio=2.0,
+    g_sys, mol, *, title_str, model_str, energy_tot, virial_ratio=None,
     mult=None, is_spinor=False, is_spin_free=True, c_au=None,
     pair_density_unavailable=False, xc_tier=None, operator_record=None,
 ):
@@ -1486,7 +1488,8 @@ def _write_scalar_system(
     g_sys.create_dataset('n_perturbations', data=np.int32(0))
     if energy_tot is not None:
         g_sys.create_dataset('energy_hartree', data=np.float64(energy_tot))
-    g_sys.create_dataset('virial_ratio', data=np.float64(virial_ratio))
+    if virial_ratio is not None:
+        g_sys.create_dataset('virial_ratio', data=np.float64(virial_ratio))
     g_sys.create_dataset('is_four_component', data=np.int32(0))
     g_sys.create_dataset('is_spinor', data=np.int32(1 if is_spinor else 0))
     g_sys.create_dataset('is_spin_free', data=np.int32(1 if is_spin_free else 0))
@@ -2626,6 +2629,8 @@ def write_aimh5(
             model_str=model_str,
             title_str=title_str,
             pair_density_unavailable=False,
+            virial_ratio=aim_operator.virial_ratio(
+                mol, e_tot, mo_coeff @ D_mo @ mo_coeff.T, ext_fields, edf, calculation=obj),
             mf_integrals=getattr(obj, '_scf', None) if include_integrals else None,
             include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
         )
@@ -2713,6 +2718,9 @@ def write_aimh5(
             model_str='FCI',
             title_str=title or 'PySCF FCI',
             pair_density_unavailable=False,
+            virial_ratio=(aim_operator.virial_ratio(
+                mol, e_tot, mo_coeff @ rdm1_act @ mo_coeff.T, ext_fields, edf, calculation=mf_ref)
+                if aim_operator.fci_h1_matches(obj, mf_ref, mo_coeff) else None),
             mf_integrals=mf_ref if include_integrals else None,
             include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
         )
@@ -2750,6 +2758,8 @@ def write_aimh5(
             core_spins = ['Alpha'] * len(ia) + ['Beta'] * len(ib)
             core_ene = np.zeros(len(core_occ), dtype=np.float64)
             core_prim = prim_ab
+            dm_ao = ((no_a[:, ia] * occ_a[ia]) @ no_a[:, ia].T
+                      + (no_b[:, ib] * occ_b[ib]) @ no_b[:, ib].T)
         else:
             mo_c = np.asarray(mo_coeff, dtype=np.float64)
             dm_r = 0.5 * (np.asarray(dm1, dtype=np.float64) + np.asarray(dm1, dtype=np.float64).T)
@@ -2762,6 +2772,7 @@ def write_aimh5(
             core_occ = occ_r[ir]
             core_spins = ['Alpha and Beta'] * len(ir)
             core_ene = np.zeros(len(core_occ), dtype=np.float64)
+            dm_ao = (no_r[:, ir] * occ_r[ir]) @ no_r[:, ir].T
 
         return _write_scalar_payload_aimh5(
             h5_p, mid, mol, atomic_Z, edf,
@@ -2771,6 +2782,8 @@ def write_aimh5(
             model_str=model_str,
             title_str=title or f'PySCF {model_str}',
             pair_density_unavailable=True,
+            virial_ratio=aim_operator.virial_ratio(
+                mol, e_tot, dm_ao, ext_fields, edf, calculation=obj),
             mf_integrals=mf_ref if include_integrals else None,
             include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
         )
@@ -2838,6 +2851,9 @@ def write_aimh5(
                 model_str=model_str,
                 title_str=title or f'PySCF {model_str}',
                 pair_density_unavailable=bool(is_dft) or aim_operator.is_smeared(obj),
+                virial_ratio=aim_operator.virial_ratio(
+                    mol, e_tot, (mo_a[:, ia] * occ_a[ia]) @ mo_a[:, ia].T
+                    + (mo_b[:, ib] * occ_b[ib]) @ mo_b[:, ib].T, ext_fields, edf, calculation=obj),
                 mf_integrals=obj if include_integrals else None,
                 include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
                 operator_record=scf_record,
@@ -2867,6 +2883,9 @@ def write_aimh5(
                 model_str=model_str,
                 title_str=title or f'PySCF {model_str}',
                 pair_density_unavailable=aim_operator.is_smeared(obj),
+                virial_ratio=aim_operator.virial_ratio(
+                    mol, e_tot, (mo_coeff[:, occ_idx] * mo_occ[occ_idx]) @ mo_coeff[:, occ_idx].T,
+                    ext_fields, edf, calculation=obj),
                 mf_integrals=obj if include_integrals else None,
                 include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
                 operator_record=scf_record,
@@ -2884,6 +2903,9 @@ def write_aimh5(
             model_str=model_str,
             title_str=title or f'PySCF {model_str}',
             pair_density_unavailable=bool(is_dft) or aim_operator.is_smeared(obj),
+            virial_ratio=aim_operator.virial_ratio(
+                mol, e_tot, (mo_coeff[:, occ_idx] * mo_occ[occ_idx]) @ mo_coeff[:, occ_idx].T,
+                ext_fields, edf, calculation=obj),
             mf_integrals=obj if include_integrals else None,
             include_2e=include_2e, tau=tau, ext_fields=ext_fields, project_title=project_title,
             operator_record=scf_record,
@@ -2902,6 +2924,7 @@ def _write_scalar_payload_aimh5(
     state_rdms=None,
     active_2rdms=None,
     energy_tot=0.0,
+    virial_ratio=None,
     model_str='Unknown',
     title_str='PySCF Wavefunction',
     pair_density_unavailable=False,
@@ -2924,7 +2947,7 @@ def _write_scalar_payload_aimh5(
         _write_scalar_system(
             groups['system'], mol,
             title_str=title_str, model_str=model_str, energy_tot=energy_tot,
-            is_spinor=is_spinor, is_spin_free=is_spin_free, c_au=c_au,
+            virial_ratio=virial_ratio, is_spinor=is_spinor, is_spin_free=is_spin_free, c_au=c_au,
             pair_density_unavailable=pair_density_unavailable,
             operator_record=operator_record,
         )
@@ -3095,7 +3118,6 @@ def _write_4c_object_to_aimh5(
         g_sys.create_dataset('multiplicity', data=np.int32(abs(neleca - nelecb) + 1))
         g_sys.create_dataset('n_perturbations', data=np.int32(0))
         g_sys.create_dataset('energy_hartree', data=np.float64(e_tot))
-        g_sys.create_dataset('virial_ratio', data=np.float64(2.0))
         g_sys.create_dataset('is_four_component', data=np.int32(1))
         g_sys.create_dataset('is_spinor', data=np.int32(1))
         g_sys.create_dataset('is_spin_free', data=np.int32(0))

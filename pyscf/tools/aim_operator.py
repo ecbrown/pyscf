@@ -223,6 +223,67 @@ def _scalar_hcore_vacuum(mol):
     return hf.get_hcore(mol)
 
 
+def has_coulomb_hcore(obj):
+    '''False when a calculation object, or the SCF object under it, says that its orbitals solve a
+    core Hamiltonian other than the nonrelativistic kinetic energy and the attraction of the nuclei:
+    Dirac or X2C, a solvent model, or another ``get_hcore`` (another scalar-relativistic operator, an
+    applied field, point charges).'''
+    while obj is not None:
+        if _is_dhf(obj) or hasattr(obj, 'with_x2c') or getattr(obj, 'with_solvent', None) is not None:
+            return False
+        mol = getattr(obj, 'mol', None)
+        if mol is not None and hasattr(obj, 'get_hcore'):
+            h = np.asarray(obj.get_hcore())
+            h0 = _scalar_hcore_vacuum(mol)
+            if h.shape != h0.shape or np.iscomplexobj(h) or not np.allclose(h, h0, rtol=0, atol=1e-10):
+                return False
+        obj = getattr(obj, '_scf', None)
+    return True
+
+
+def fci_h1_matches(fci_obj, mf, mo_coeff):
+    '''Whether an FCI solver is known to have solved the core Hamiltonian of ``mf``.
+
+    A solver keeps no reference object. ``fci.FCI(mf)`` binds its one-electron
+    matrix as a default argument of ``kernel``; its eigenvalues must be those of
+    the core Hamiltonian of ``mf`` in ``mo_coeff``, whatever the orbital signs or
+    rotations. False when there is no reference or no such matrix to compare.
+    '''
+    if mf is None:
+        return False
+    defaults = getattr(getattr(fci_obj, 'kernel', None), '__defaults__', None)
+    h1 = defaults[0] if defaults else None
+    if not (isinstance(h1, np.ndarray) and h1.shape == (mo_coeff.shape[-1],) * 2):
+        return False
+    h1_ref = mo_coeff.conj().T @ mf.get_hcore() @ mo_coeff
+    return bool(np.allclose(np.linalg.eigvalsh(h1), np.linalg.eigvalsh(h1_ref), rtol=0, atol=1e-6))
+
+
+def virial_ratio(mol, energy, dm, ext_fields=None, edf_primitives=None, calculation=None):
+    r'''``-V/T = (T - E)/T`` of a state of ``mol`` with total energy ``E`` and spin-summed AO density
+    ``dm``, ``T`` being the kinetic energy of ``-1/2 nabla^2``; ``None`` where the state has none: an
+    unknown energy, an external field, a periodic cell, an effective core potential, pseudopotential
+    or core density, a density that does not hold all the electrons, or a ``calculation`` with another
+    core Hamiltonian (:func:`has_coulomb_hcore`).  Spinor and four-component states have no ratio
+    here: their writers do not ask.'''
+    if energy is None or not math.isfinite(energy) or energy == 0.0:
+        return None
+    if mol.has_ecp() or getattr(mol, '_pseudo', None) or getattr(mol, 'a', None) is not None:
+        return None
+    if edf_primitives and len(edf_primitives.get('exponents', ())) > 0:
+        return None
+    if any(v is not None and np.any(np.asarray(v) != 0) for v in (ext_fields or {}).values()):
+        return None
+    if calculation is not None and not has_coulomb_hcore(calculation):
+        return None
+    dm = np.asarray(dm)
+    n_elec = np.einsum('ij,ji->', dm, mol.intor_symmetric('int1e_ovlp')).real
+    t_kin = np.einsum('ij,ji->', dm, mol.intor_symmetric('int1e_kin')).real
+    if abs(n_elec - mol.nelectron) > 1e-6 or not t_kin > 1e-10:
+        return None
+    return float((t_kin - energy) / t_kin)
+
+
 def _named_extras(mf, dm):
     '''Energies that ``mf.e_tot`` holds besides ``nuc + e1 + e2``, by name.
 

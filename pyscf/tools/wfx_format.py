@@ -39,6 +39,7 @@ from pyscf.data import nist
 from pyscf.fci import cistring
 from pyscf.fci import spin_op
 from pyscf.grad import sacasscf as sacasscf_grad
+from pyscf.tools import aim_operator
 from pyscf.mcscf import newton_casscf
 from pyscf.tools import aim_operator
 
@@ -617,9 +618,14 @@ def write_wfx(
         mo_energy : ndarray, optional
             MO energies (defaults to zeros).
         energy_tot : float, optional
-            Total energy E = T + Vne + Vee + Vnn in Hartree.
-        virial_ratio : float, optional
-            Virial ratio -V / T (computed automatically when None and energy_tot is given).
+            Total energy E = T + Vne + Vee + Vnn in Hartree.  Without it the energy and the
+            virial ratio are left out of the file.
+        virial_ratio : float, None or False, optional
+            Virial ratio -V / T.  None computes it from the orbitals where the state has one
+            (:func:`pyscf.tools.aim_operator.virial_ratio`) and leaves it out otherwise; False
+            leaves it out.  The arrays do not say which core Hamiltonian they solve: pass False
+            for a scalar-relativistic (X2C) state, one in an applied field written without
+            ``ext_fields``, or an embedded one.  A calculation object passed as ``mol`` is checked.
         mult : int, optional
             Electronic spin multiplicity 2S + 1 (default 1).
         title : str
@@ -728,19 +734,12 @@ def write_wfx(
         core_spins = ['Alpha and Beta'] * len(occ_idx)
         dm_ao_core = (c_mo[:, occ_idx] * core_occ) @ c_mo[:, occ_idx].T
 
-    if energy_tot is None:
-        energy_tot = 0.0
-    if virial_ratio is None:
-        if energy_tot != 0.0:
-            kin_ao = mol.intor('int1e_kin')
-            t_kin = float(np.einsum('pq,qp->', kin_ao, dm_ao_core))
-            if abs(t_kin) > 1e-14:
-                v_pot = float(energy_tot) - t_kin
-                virial_ratio = -v_pot / t_kin
-            else:
-                virial_ratio = 2.0
-        else:
-            virial_ratio = 2.0
+    if virial_ratio is None and relativistic_spinor is None:
+        virial_ratio = aim_operator.virial_ratio(
+            mol, None if energy_tot is None else float(energy_tot), dm_ao_core,
+            ext_fields=ext_fields, edf_primitives=edf_primitives)
+    elif virial_ratio is False:
+        virial_ratio = None
 
     E_vec = np.zeros(3, dtype=np.float64)
     B_vec = np.zeros(3, dtype=np.float64)
@@ -867,13 +866,15 @@ def write_wfx(
             _write_matrix_lines(fout, core_prim[:, imo], per_line=5)
         fout.write('</Molecular Orbital Primitive Coefficients>\n\n')
 
-        fout.write('<Energy = T + Vne + Vee + Vnn>\n')
-        fout.write(' %22.15E\n' % float(energy_tot))
-        fout.write('</Energy = T + Vne + Vee + Vnn>\n\n')
+        if energy_tot is not None:
+            fout.write('<Energy = T + Vne + Vee + Vnn>\n')
+            fout.write(' %22.15E\n' % float(energy_tot))
+            fout.write('</Energy = T + Vne + Vee + Vnn>\n\n')
 
-        fout.write('<Virial Ratio (-V/T)>\n')
-        fout.write(' %22.15E\n' % float(virial_ratio))
-        fout.write('</Virial Ratio (-V/T)>\n\n')
+        if virial_ratio is not None:
+            fout.write('<Virial Ratio (-V/T)>\n')
+            fout.write(' %22.15E\n' % float(virial_ratio))
+            fout.write('</Virial Ratio (-V/T)>\n\n')
 
         # --- AIM-WFX-3.0 / PGA-WFX-2.0 Extended Blocks ---
         fout.write('<AIM Extended WFX Version>\n')
@@ -1589,11 +1590,11 @@ def read_wfx(filename):
 
     data['energy_tot'] = (
         float(_parse_floats(sections['Energy = T + Vne + Vee + Vnn'])[0])
-        if 'Energy = T + Vne + Vee + Vnn' in sections else 0.0
+        if 'Energy = T + Vne + Vee + Vnn' in sections else None
     )
     data['virial_ratio'] = (
         float(_parse_floats(sections['Virial Ratio (-V/T)'])[0])
-        if 'Virial Ratio (-V/T)' in sections else 2.0
+        if 'Virial Ratio (-V/T)' in sections else None
     )
 
     # Extended AIM-WFX-3.0 / PGA-WFX-2.0 sections
@@ -2923,6 +2924,7 @@ def run_multispin_sacasscf_and_export_wfx(
             mol=mol,
             mo_coeff=mc.mo_coeff,
             energy_tot=e_states[0],
+            virial_ratio=None if aim_operator.has_coulomb_hcore(mc) else False,
             mult=int(state_ensemble[0]['mult']),
             title=title,
             model=f'SA-CASSCF({sum(fci.addons._unpack_nelec(nelecas))}e,{ncas}o)',
@@ -3117,6 +3119,7 @@ def run_rhf_tdhf_and_export_wfx(
             mo_occ=mf.mo_occ,
             mo_energy=mf.mo_energy,
             energy_tot=e_rhf,
+            virial_ratio=None if aim_operator.has_coulomb_hcore(mf) else False,
             mult=1,
             title=title,
             model='RHF',

@@ -1046,6 +1046,7 @@ class AIM:
         self._wfx_export_bundle = None
         self._pyscf_source = None
         self._nuclei = None
+        self._virial_known = True
 
         if _raw_ptr is not None:
             self._ptr = _raw_ptr
@@ -1374,6 +1375,19 @@ class AIM:
                     mo_coeff = mo_coeff * signs[None, :]
 
         self.mol = mol
+        # a solver keeps no reference object: a virial ratio is written only when its one-electron matrix is
+        # that of the reference whose orbitals are used here
+        if isinstance(ref_obj, scf.hf.SCF):
+            mf_ref = ref_obj
+        elif ref_obj is not None:
+            mf_ref = None
+        elif getattr(fci_obj, 'mo_coeff', None) is not None:
+            mf_ref = getattr(fci_obj, '_scf', None)
+        else:
+            mf_ref = getattr(fci_obj, '_scf', None)
+            if mf_ref is None:
+                mf_ref = mf_tmp  # the branch above that ran a fresh SCF
+        self._virial_known = aim_operator.fci_h1_matches(fci_obj, mf_ref, mo_coeff)
         atomic_Z, edf = self._resolve_nuclear_charges_and_edf(mol, restore_ecp_edf, edf_primitives)
         coords = mol.atom_coords()
         nmo = mo_coeff.shape[1]
@@ -2152,6 +2166,9 @@ class AIM:
             kw = dict(self._wfx_export_bundle)
             if title is not None:
                 kw['title'] = title
+            sources = self._pyscf_source if isinstance(self._pyscf_source, tuple) else (self._pyscf_source,)
+            if not (self._virial_known and all(aim_operator.has_coulomb_hcore(item) for item in sources)):
+                kw['virial_ratio'] = False  # the arrays do not say which core Hamiltonian they solve
             return wfx_format.write_wfx(path, **kw)
 
         if self._pyscf_source is not None and self.mol is not None:

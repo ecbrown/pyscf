@@ -24,7 +24,7 @@ import unittest
 import h5py
 import numpy as np
 
-from pyscf import gto, mcscf, scf
+from pyscf import dft, fci, gto, mcscf, mp, scf
 from pyscf.mcscf.krgasscf import KRCASSCF
 from pyscf.tools import aimh5_format, wfx_format
 
@@ -257,6 +257,77 @@ class KnownValues(unittest.TestCase):
                 self.assertAlmostEqual(h5_res['basins']['sum_N'], 2.0, places=3)
                 wfx_res = wfx_format.read_aim_results(out_wfx)
                 self.assertIsNotNone(wfx_res['topology'])
+
+
+    def test_virial_ratio_only_where_it_is_minus_v_over_t(self):
+        mol = gto.M(atom='Li 0 0 0; H 0 0 3.015', unit='Bohr', basis='sto-3g', verbose=0)
+        t_ao = mol.intor('int1e_kin')
+
+        def expected(energy, dm):
+            t = np.einsum('ij,ji', dm, t_ao)
+            return (t - energy) / t
+
+        def written(obj, tmp, name):
+            h5_path = os.path.join(tmp, name + '.aimh5')
+            aimh5_format.write_aimh5(h5_path, obj)
+            with h5py.File(h5_path, 'r') as f:
+                group = f if 'system' in f else next(iter(f.values()))
+                h5_value = float(group['system']['virial_ratio'][()]) if 'virial_ratio' in group['system'] else None
+            return h5_value
+
+        mf = scf.RHF(mol).run(conv_tol=1e-12)
+        ks = dft.RKS(mol, xc='pbe').run(conv_tol=1e-12)
+        df = scf.RHF(mol).density_fit().run(conv_tol=1e-12)
+        pt = mp.MP2(mf).run()
+        solver = fci.FCI(mf)
+        e_fci, ci = solver.kernel()
+        dm_fci = mf.mo_coeff @ solver.make_rdm1(ci, mf.mo_coeff.shape[1], mol.nelectron) @ mf.mo_coeff.T
+        x2c = scf.RHF(mol).x2c().run(conv_tol=1e-12)
+        solver_x2c = fci.FCI(x2c)
+        solver_x2c.kernel()
+        field = scf.RHF(mol)
+        h_field = field.get_hcore() + 0.01 * mol.intor('int1e_r')[2]
+        field.get_hcore = lambda *args: h_field
+        field.run(conv_tol=1e-12)
+        with tempfile.TemporaryDirectory() as tmp:
+            # the FCI solver keeps no orbitals: the writer takes them from an SCF of its own, so that case
+            # is compared to the accuracy of two SCF convergences
+            for name, obj, value in (
+                ('rhf', mf, expected(mf.e_tot, mf.make_rdm1())),
+                ('rks', ks, expected(ks.e_tot, ks.make_rdm1())),
+                ('df', df, expected(df.e_tot, df.make_rdm1())),
+                ('mp2', pt, expected(pt.e_tot, pt.make_rdm1(ao_repr=True))),
+                ('fci', solver, expected(e_fci, dm_fci)),
+                ('x2c', x2c, None),
+                ('x2c_fci', solver_x2c, None),
+                ('field', field, None),
+            ):
+                got = written(obj, tmp, name)
+                if value is None:
+                    self.assertIsNone(got, name)
+                else:
+                    self.assertAlmostEqual(got, value, delta=1e-5 if name == 'fci' else 1e-8, msg=name)
+
+            # the WFX writer follows the same rule, and leaves no placeholder
+            for name, obj, value in (('rhf', mf, expected(mf.e_tot, mf.make_rdm1())), ('x2c', x2c, None)):
+                path = os.path.join(tmp, name + '_direct.wfx')
+                wfx_format.write_wfx(path, obj)
+                got = wfx_format.read_wfx(path)['virial_ratio']
+                if value is None:
+                    self.assertIsNone(got, name)
+                    self.assertNotIn('<Virial Ratio', Path(path).read_text())
+                else:
+                    self.assertAlmostEqual(got, value, delta=1e-8, msg=name)
+
+        iod = gto.M(atom='I 0 0 0; H 0 0 3.04', unit='Bohr', basis={'I': 'lanl2dz', 'H': 'sto-3g'},
+                    ecp={'I': 'lanl2dz'}, verbose=0)
+        ecp = scf.RHF(iod).run(conv_tol=1e-10)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'ecp.aimh5')
+            aimh5_format.write_aimh5(path, ecp)
+            with h5py.File(path, 'r') as f:
+                group = f if 'system' in f else next(iter(f.values()))
+                self.assertNotIn('virial_ratio', group['system'])
 
 
 if __name__ == '__main__':
