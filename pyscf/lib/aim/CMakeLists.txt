@@ -36,7 +36,10 @@ set_target_properties(aim PROPERTIES
 
 target_include_directories(aim BEFORE PUBLIC "${_aim_source_dir}")
 
-if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|IntelLLVM")
+if(CMAKE_C_COMPILER_ID STREQUAL "IntelLLVM")
+  # icx uses a fast floating-point model unless told otherwise, and aim.h refuses it
+  target_compile_options(aim PRIVATE -Werror=vla -Werror -fp-model=precise -ffp-contract=off -Wno-overriding-option)
+elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(aim PRIVATE -Werror=vla -Werror -ffp-contract=off)
 endif()
 
