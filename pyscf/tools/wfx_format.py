@@ -39,7 +39,6 @@ from pyscf.data import nist
 from pyscf.fci import cistring
 from pyscf.fci import spin_op
 from pyscf.grad import sacasscf as sacasscf_grad
-from pyscf.tools import aim_operator
 from pyscf.mcscf import newton_casscf
 from pyscf.tools import aim_operator
 
