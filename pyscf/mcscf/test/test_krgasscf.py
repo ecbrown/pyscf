@@ -23,6 +23,7 @@ relativistic 2c/4c `PGA-WFX-2.0` spinor interchange.
 import os
 import numpy as np
 import pytest
+import scipy.linalg
 
 from pyscf import gto
 from pyscf import scf
@@ -382,6 +383,102 @@ def test_multigas_hcl_ras_ngas3_and_corehole_l23_ngas4(tmp_path):
         assert d_ch['relativistic_spinor']['gas_spec']['cum_elec_max'] == [5, 7, 13, 14]
         assert exp_ch['scalar_orthonormality']['max_abs_err_ext'] < 1e-13
         assert exp_ch['spinor_orthonormality']['max_abs_err_spinor'] < 1e-13
+
+
+def _independent_ci(mc, mo_coeff, allowed):
+    '''(restricted, unrestricted) spectrum of a determinant CI that shares no code with krgasscf: PySCF's
+    spinor FCI on integrals taken from ``mf.get_hcore`` and ``mf.get_jk``, restricted to the determinants
+    ``allowed`` accepts (a string holds one bit per active spinor).'''
+    from pyscf.fci import cistring, fci_dhf_slow
+    mf, mol = mc._scf, mc.mol
+    nc, na, ne = 2 * mc.ncore_pairs, 2 * mc.nact_pairs, mc.nelecas
+    c_core, c_act = mo_coeff[:, :nc], mo_coeff[:, nc:nc + na]
+    hcore = np.asarray(mf.get_hcore(mol), dtype=complex)
+    dm_core = c_core @ c_core.conj().T
+    vj, vk = mf.get_jk(mol, dm_core, hermi=1)
+    veff = np.asarray(vj) - np.asarray(vk)
+    ecore = mf.energy_nuc() + np.einsum('ij,ji->', hcore + .5 * veff, dm_core).real
+    h1 = c_act.conj().T @ (hcore + veff) @ c_act
+    # (pq|rs) from the Coulomb matrix of c_s c_r^dagger, taken as two Hermitian densities
+    dms = []
+    for r in range(na):
+        for s in range(na):
+            x = np.outer(c_act[:, s], c_act[:, r].conj())
+            dms += [.5 * (x + x.conj().T), -.5j * (x - x.conj().T)]
+    vj = mf.get_jk(mol, np.asarray(dms), hermi=1, with_k=False)[0]
+    eri = np.empty((na,) * 4, dtype=complex)
+    for r in range(na):
+        for s in range(na):
+            k = 2 * (r * na + s)
+            eri[:, :, r, s] = c_act.conj().T @ (vj[k] + 1j * vj[k + 1]) @ c_act
+    h2e = fci_dhf_slow.absorb_h1e(h1, eri, na, ne, .5)
+    strings = cistring.make_strings(range(na), ne)
+    hmat = np.empty((len(strings),) * 2, dtype=complex)
+    for k, unit in enumerate(np.eye(len(strings), dtype=complex)):
+        hmat[:, k] = fci_dhf_slow.contract_2e(h2e, unit, na, ne)
+    assert np.max(np.abs(hmat - hmat.conj().T)) < 1e-10
+    keep = [k for k, s in enumerate(strings) if allowed(int(s))]
+    return np.linalg.eigvalsh(hmat[np.ix_(keep, keep)]) + ecore, np.linalg.eigvalsh(hmat) + ecore
+
+
+def _electrons(string, first, n):
+    return bin((string >> first) & ((1 << n) - 1)).count('1')
+
+
+def test_gas_restriction_matches_independent_determinant_ci(tmp_path):
+    '''Restricted active spaces against an independent determinant CI at the same orbitals, the orbital
+    gradient against central differences of the energy, and the reporting of a lack of convergence.'''
+    h2o = gto.M(atom='O 0 0 0.1173; H 0 0.7572 -0.4692; H 0 -0.7572 -0.4692', basis='sto-3g', verbose=0)
+    hcl = gto.M(atom='Cl 0 0 0; H 0 0 2.4086', unit='Bohr', basis='sto-3g', verbose=0)
+    mf_sf = make_2c_bp1e_scf(h2o, so_scale=0.0)
+    mf_sf.conv_tol = 1e-12
+    mf_sf.kernel()
+    mf_so = scf.X2C(hcl).set(conv_tol=1e-12).run()
+    cases = (
+        # 8 electrons in 4 + 2 pairs, at most one of them in the second space
+        (KRGASSCF(mf_sf, [4, 2], [7, 8], [8, 8], ncore=1),
+         lambda s: _electrons(s, 0, 8) >= 7),
+        # RAS1 and RAS3 without RAS2: at most 2 holes and 1 particle
+        (KRRASSCF(mf_sf, 3, 2, 0, 2, 1, 6, ncore=2),
+         lambda s: 6 - _electrons(s, 0, 6) <= 2 and _electrons(s, 6, 4) <= 1),
+        # spin-orbit coupling, complex integrals: at most one electron in the second space
+        (KRGASSCF(mf_so, [4, 1], [7, 8], [8, 8], ncore=5),
+         lambda s: _electrons(s, 0, 8) >= 7),
+    )
+    for mc, allowed in cases:
+        mc.kernel()
+        assert mc.converged
+        e_res, e_cas = _independent_ci(mc, mc.mo_coeff, allowed)
+        data = mc._last_state_data
+        assert len(e_res) == mc.fcisolver.ndet < len(e_cas)
+        assert np.max(np.abs(e_res - (data['full_eig'][0] + data['ecore']))) < 1e-8
+        assert abs(e_res[0] - mc.e_states[0]) < 1e-8
+        assert e_res[0] - e_cas[0] > 1e-3
+
+        # the orbital gradient at a point that is not stationary
+        gen, _ = mc.build_orbital_generators()
+        u = scipy.linalg.expm(np.einsum('m,mpq->pq', .04 * np.sin(1.3 * np.arange(len(gen)) + .7), gen))
+        grad = mc._evaluate_ci_and_fock(u, gen)['grad_orb']
+        h = 1e-4
+        fd = np.array([(mc._evaluate_ci_and_fock(u @ scipy.linalg.expm(h * g))['e_sa']
+                        - mc._evaluate_ci_and_fock(u @ scipy.linalg.expm(-h * g))['e_sa']) / (2 * h)
+                       for g in gen])
+        assert np.linalg.norm(grad) > 1e-2
+        assert np.max(np.abs(grad - fd)) < 1e-6
+
+    # no convergence is reported as such, by the object and by what it exports
+    mc = KRGASSCF(mf_so, [3, 1, 1], [5, 7, 8], [6, 8, 8], ncore=5, nroots=3)
+    mc.max_cycle_macro = 1
+    mc.kernel()
+    assert not mc.converged
+    export_krgasscf_wfx(str(tmp_path / 'unconverged.wfx'), mc)
+    states = read_wfx(str(tmp_path / 'unconverged.wfx'))['rdm_archive']['states']
+    assert len(states) == 3 and all(not state['converged'] for state in states)
+    assert all(state['data_status'] == 'PySCF reports nonconvergence' for state in states)
+
+    # the core-hole option reaches the base class from the RAS and CAS classes
+    assert KRRASSCF(mf_so, 2, 1, 2, 1, 1, 8, ncore=5, cvs_core_gas=(0,)).cvs_core_gas == {0}
+    assert KRCASSCF(mf_so, 5, 8, ncore=5, cvs_core_gas=(0,)).cvs_core_gas == {0}
 
 
 def test_dirac_wfx_interoperability_when_available():
