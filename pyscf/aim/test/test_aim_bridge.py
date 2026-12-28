@@ -530,6 +530,7 @@ B    I
                     bas_c1 = aim_sa.integrate_basins(**grid_kw, sym_mode=AIM_SYM_C1)
                     self.assertEqual(bas_sa['n_unique_computed'], 2)
                     self.assertEqual(bas_c1['n_unique_computed'], 2)
+                    self.assertTrue(bas_c1['converged'])
                     self.assertLess(abs(bas_sa['atoms'][1]['N'] - bas_c1['atoms'][1]['N']), 1e-11)
                     self.assertLess(abs(bas_sa['sum_E_BIE'] - bas_c1['sum_E_BIE']), 1e-10)
 
@@ -554,6 +555,17 @@ B    I
                 _set_explicit_pair_density(aim_1rdm, mc_pi, rdm1_act)
                 bas_1rdm = aim_1rdm.integrate_basins(**grid_kw)
 
+                # At 2.60 bohr both states have a non-nuclear attractor between the atoms (the released aim
+                # finds 3 attractors and 2 bond critical points).  The per-atom route of the bridge shares its
+                # electrons and reports both basins as not converged: the 5.500 of this bond length are shared
+                # numbers, not certified basin populations.
+                for bas in (bas_sa, bas_q, bas_wfx, bas_1rdm):
+                    if R < 3.0:
+                        self.assertFalse(bas['converged'])
+                        self.assertEqual(bas['n_unconverged_atoms'], 2)
+                    else:
+                        self.assertTrue(bas['converged'])
+
                 inter_repulsion = None
                 if R >= 8.0:
                     p2_uncorr_ab, n_ab_exact, n_ab_1rdm = _build_interatomic_uncorrelated_2rdm(
@@ -565,6 +577,7 @@ B    I
                     aim_uncorr_ab = AIM(mc_pi, use_2rdm=True)
                     _set_explicit_pair_density(aim_uncorr_ab, mc_pi, rdm1_act, p2_uncorr_ab)
                     bas_uncorr_ab = aim_uncorr_ab.integrate_basins(**grid_kw)
+                    self.assertTrue(bas_uncorr_ab['converged'])
                     inter_repulsion = bas_uncorr_ab['sum_E_BIE'] - bas_sa['sum_E_BIE']
                     self.assertAlmostEqual(
                         inter_repulsion, 0.25 / R, delta=(7.0e-3 if R < 10.0 else 5.0e-4)
