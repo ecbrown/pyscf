@@ -479,3 +479,29 @@ has_traced_paths 1
     assert parsed['traced_paths']['n_paths'] == 1
     assert parsed['traced_paths']['points_xyz'].shape == (2, 3)
 
+
+def test_read_aim_results_held_nucleus_rows(tmp_path):
+    # AIM 1.2.0, row layout 3: a proton at 1.5 bohr from He2+ has no density maximum of its own.
+    # The rows are those the released AIM wrote for it: the He basin holds the H nucleus.
+    block = """<AIM Atomic Basins>
+ 2 1 1 3
+ 1 3.00000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 1.99999996640186195e+00 1.00000003359813805e+00 -1.09191895824828417e-20 6.40940737423254106e-20 -1.29717855010984939e+00 NaN 3.12125349121430373e+00 3.12125307662968554e+00 -4.14584618191327081e-07 -5.45104224770687917e+00 -2.32978875649257589e+00 0.00000000000000000e+00 NaN 1.90866312843042188e-09 1.10949084843142767e-08 102544 0 0
+ 2 0.00000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 1.50000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 NaN 0.00000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 0.00000000000000000e+00 NaN 0.00000000000000000e+00 0.00000000000000000e+00 0 0 1
+</AIM Atomic Basins>
+"""
+    atoms = wfx_format.read_aim_results(block)['basins']['atoms']
+    assert [a['host_basin'] for a in atoms] == [0, 1]
+    assert [a['nuclear_charge'] for a in atoms] == [3.0, 0.0]
+    assert [a['n_points'] for a in atoms] == [102544, 0]
+    assert np.isclose(atoms[0]['N'], 2.0, atol=1e-6) and atoms[1]['N'] == 0.0
+    assert np.isclose(atoms[0]['E_BIE'], -2.329788756, atol=1e-8)
+
+    # the column survives the copy of the results into AIM-H5
+    from pyscf.tools import aimh5_format
+    mol = gto.M(atom='He 0 0 0; H 0 0 1.5', unit='Bohr', basis='sto-3g', charge=1, verbose=0)
+    wfx_path = tmp_path / 'heh.wfx'
+    wfx_format.write_wfx(str(wfx_path), scf.RHF(mol).run())
+    wfx_path.write_text(wfx_path.read_text() + block)
+    aimh5_format.wfx_to_aimh5(str(wfx_path), str(tmp_path / 'heh.aimh5'))
+    atoms = aimh5_format.read_aimh5_results(str(tmp_path / 'heh.aimh5'))['basins']['atoms']
+    assert [a['host_basin'] for a in atoms] == [0, 1]

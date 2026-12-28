@@ -361,6 +361,9 @@ def _write_aim_results_into_groups(groups, aim_results):
         gbas.create_dataset('errors_present', data=np.int32(1 if basins.get('errors_present') else 0))
         if atoms:
             gbas.create_dataset('atom_index', data=np.asarray([a['atom_index'] for a in atoms], dtype=np.int32))
+            if any(a.get('host_basin') for a in atoms):  # written only when a nucleus is held, as AIM does
+                gbas.create_dataset('host_basin', data=np.asarray([a.get('host_basin', 0) for a in atoms],
+                                                                  dtype=np.int32))
             for k in ('nuclear_charge', 'N', 'q', 'volume', 'G', 'K', 'L',
                       'V_BIE', 'E_BIE', 'dV_surf', 'lambda_loc'):
                 gbas.create_dataset(k, data=np.asarray([a[k] for a in atoms], dtype=np.float64))
@@ -3324,6 +3327,7 @@ def read_aimh5_results(h5_path, mol_id=None):
                 eL = np.asarray(gbas['radial_error_L'][:], dtype=np.float64) if epres and 'radial_error_L' in gbas else np.zeros(nat)
                 npt = np.asarray(gbas['n_points'][:], dtype=np.int64) if epres and 'n_points' in gbas else np.zeros(nat, dtype=np.int64)
                 nun = np.asarray(gbas['n_unconverged_panels'][:], dtype=np.int32) if epres and 'n_unconverged_panels' in gbas else np.zeros(nat, dtype=np.int32)
+                host = np.asarray(gbas['host_basin'][:], dtype=np.int32) if 'host_basin' in gbas else np.zeros(nat, dtype=np.int32)
                 for i in range(nat):
                     atoms.append({
                         'atom_index': int(aidx[i]),
@@ -3344,6 +3348,7 @@ def read_aimh5_results(h5_path, mol_id=None):
                         'radial_error_L': float(eL[i]),
                         'n_points': int(npt[i]),
                         'n_unconverged_panels': int(nun[i]),
+                        'host_basin': int(host[i]),
                     })
             out['basins'] = {
                 'n_atoms': nat,

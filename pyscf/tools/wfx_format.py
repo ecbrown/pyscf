@@ -4446,9 +4446,12 @@ def read_aim_results(wfx_path_or_text):
     AIM 0.0.2 renamed the basin interaction energy from IQA to BIE: the block is
     ``<AIM BIE>`` (basin energies ``V_BIE``/``E_BIE``, result key ``'bie'``,
     ``'has_bie'``).  ``<AIM IQA ...>`` files of AIM 0.0.1 are still read, into the
-    same keys.  The ``<AIM Atomic Basins>`` rows have two layouts, told apart by
+    same keys.  The ``<AIM Atomic Basins>`` rows have three layouts, told apart by
     an optional fourth header number: none or ``1`` for 0.0.1 (a reserved energy
-    column precedes ``V``/``E``), ``2`` for 0.0.2 (no such column).
+    column precedes ``V``/``E``), ``2`` since 0.0.2 (no such column), ``3`` since
+    1.2.0 when a nucleus is held (a last column ``host_basin``: ``1 +`` the row of
+    the basin that holds the nucleus, ``0`` for a basin, negative for a nucleus
+    that no basin was shown to contain; ``0`` in every row of layouts 1 and 2).
     '''
     if isinstance(wfx_path_or_text, os.PathLike) or (
         isinstance(wfx_path_or_text, str)
@@ -4564,12 +4567,12 @@ def read_aim_results(wfx_path_or_text):
             has_bie = bool(int(head[1]))
             errors_present = bool(int(head[2]))
             layout = int(head[3]) if len(head) > 3 else 1
-            if layout not in (1, 2):
+            if layout not in (1, 2, 3):
                 raise ValueError(f'unknown <AIM Atomic Basins> row layout {layout}')
             toks = ' '.join(lines[1:]).split()
             idx = 0
             row_len = 22 if layout == 2 else 23
-            off = 14 if layout == 2 else 15  # first of V, E after the L column
+            off = 15 if layout == 1 else 14  # first of V, E after the L column
             atoms = []
             for _ in range(nat):
                 if idx + row_len > len(toks):
@@ -4599,6 +4602,7 @@ def read_aim_results(wfx_path_or_text):
                     'radial_error_L': float(toks[idx + off + 5]),
                     'n_points': int(toks[idx + off + 6]),
                     'n_unconverged_panels': int(toks[idx + off + 7]),
+                    'host_basin': int(toks[idx + 22]) if layout == 3 else 0,
                 }
                 atoms.append(atom)
                 idx += row_len
