@@ -494,6 +494,11 @@ def wfx_to_aimh5(wfx_path, h5_path, mol_id=None, project_title=None):
         g_geom.create_dataset('coordinates_bohr', data=np.asarray(data['nuclear_coords'], dtype=np.float64).reshape(n_at, 3))
         if data.get('nuclear_names'):
             _put_str_array(g_geom, 'nuclear_names', data['nuclear_names'], min_len=8)
+        m_pf = re.search(r'<AIM Potential Family>(.*?)</AIM Potential Family>', raw_text, re.DOTALL)
+        if m_pf:
+            rows = [' '.join(ln.split()[1:4]) for ln in m_pf.group(1).splitlines() if len(ln.split()) >= 4]
+            if len(rows) == n_at:
+                _put_str_array(g_geom, 'potential_family', rows, min_len=96)
         m_ncd = re.search(r'<Nuclear Charge Distribution>(.*?)</Nuclear Charge Distribution>', raw_text, re.DOTALL)
         if m_ncd:
             _put_str_scalar(g_geom, 'nuclear_charge_model', m_ncd.group(1).strip())
@@ -1108,6 +1113,11 @@ def aimh5_to_wfx(h5_path, wfx_path, mol_id=None):
             w('<AIM Pair Density Unavailable>')
             w(' 1')
             w('</AIM Pair Density Unavailable>')
+        if 'potential_family' in geom:
+            w('<AIM Potential Family>')
+            for i, row in enumerate(_decode_str_array(geom['potential_family'][:])):
+                w(f' {i + 1} {row} {atnum[i]:.4f} {z_chg[i]:.4f}')
+            w('</AIM Potential Family>')
 
         if not is_4c and 'edf/unrolled_primitives' in bas:
             eu = bas['edf/unrolled_primitives']
@@ -1387,6 +1397,9 @@ def _write_mol_geometry(g_geom, mol, atomic_charges_override=None):
     g_geom.create_dataset('nuclear_charges', data=z_chg)
     g_geom.create_dataset('coordinates_bohr', data=coords)
     _put_str_array(g_geom, 'nuclear_names', names, min_len=8)
+    families = aim_operator.potential_families(mol)
+    if families is not None:
+        _put_str_array(g_geom, 'potential_family', [' '.join(row) for row in families], min_len=96)
 
     zetas = np.array([float(mol._env[mol._atm[ia, gto.mole.PTR_ZETA]]) for ia in range(n_at)], dtype=np.float64)
     if np.any(zetas > 0.0):
@@ -1499,7 +1512,8 @@ def _write_scalar_system(
     g_sys.create_dataset('c_au', data=np.float64(c_au if c_au is not None else lib.param.LIGHT_SPEED))
     _put_str_scalar(g_sys, 'aim_extended_wfx_version', f'{wfx_format.AIM_WFX_VERSION}  {wfx_format.PGA_WFX_GENERATOR}')
     _put_str_scalar(g_sys, 'pga_extended_wfx_version', f'{wfx_format.PGA_WFX_VERSION}  {wfx_format.PGA_WFX_GENERATOR}')
-    g_sys.create_dataset('pair_density_unavailable', data=np.int32(1 if pair_density_unavailable else 0))
+    unavailable = pair_density_unavailable or aim_operator.potential_families(mol) is not None
+    g_sys.create_dataset('pair_density_unavailable', data=np.int32(1 if unavailable else 0))
     if xc_tier is not None:
         g_sys.create_dataset('xc_tier', data=np.int32(xc_tier))
     if operator_record is not None:
@@ -3131,7 +3145,8 @@ def _write_4c_object_to_aimh5(
             # a determinant: its pair density is fixed by the 1-RDM, unless the energy is a
             # Kohn-Sham functional, whose pair density is not that of the determinant
             full_pair_density = not is_ks_state
-        g_sys.create_dataset('pair_density_unavailable', data=np.int32(0 if full_pair_density else 1))
+        unavailable = not full_pair_density or aim_operator.potential_families(mol) is not None
+        g_sys.create_dataset('pair_density_unavailable', data=np.int32(1 if unavailable else 0))
         _put_str_scalar(g_sys, 'relativistic_hamiltonian', ham_label)
         aim_operator.record_to_h5(g_sys, operator_record, _put_str_scalar, _put_str_array)
         _put_str_scalar(g_sys, 'kramers_symmetry_mode', kmode)

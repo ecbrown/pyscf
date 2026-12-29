@@ -665,6 +665,10 @@ def write_wfx(
         isinstance(mo_coeff, np.ndarray) and mo_coeff.ndim == 3
     )
 
+    # a potential in the one-electron operator is not partitioned: no basin interaction energy
+    potential_family = aim_operator.potential_families(mol)
+    if potential_family is not None:
+        pair_density_unavailable = True
     neleca, nelecb = mol.nelec
     nelec_tot = neleca + nelecb
     if mult is None:
@@ -891,6 +895,14 @@ def write_wfx(
 
         if pair_density_unavailable:
             fout.write('<AIM Pair Density Unavailable>\n 1\n</AIM Pair Density Unavailable>\n\n')
+
+        if potential_family is not None:
+            fout.write('<AIM Potential Family>\n')
+            for ia, (kind, family, name) in enumerate(potential_family):
+                z_int = 0 if family == 'GHOST' else gto.charge(mol.atom_pure_symbol(ia))
+                z_val = (mol.atom_charge(ia) if nuclear_charges_override is None else nuclear_charges_override[ia])
+                fout.write(f' {ia + 1} {kind} {family} {name} {z_int:.4f} {float(z_val):.4f}\n')
+            fout.write('</AIM Potential Family>\n\n')
 
         fout.write('<Primitive Exponents Lx Ly Lz>\n')
         for tcode in prim_types:

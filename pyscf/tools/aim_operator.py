@@ -259,6 +259,40 @@ def fci_h1_matches(fci_obj, mf, mo_coeff):
     return bool(np.allclose(np.linalg.eigvalsh(h1), np.linalg.eigvalsh(h1_ref), rtol=0, atol=1e-6))
 
 
+def _potential_name(spec, kind, default):
+    '''The library name of a potential in ``mol.ecp`` or ``mol.pseudo``, where it is one word.'''
+    if isinstance(spec, dict):
+        spec = spec.get(kind, spec.get('default'))
+    if isinstance(spec, str) and len(spec.split()) == 1 and len(spec) <= 32 and '<' not in spec:
+        return spec.strip()
+    return default
+
+
+def potential_families(mol):
+    '''``[(kind, family, potential)]`` per atom, the lines of ``<AIM Potential Family>``, where the
+    one-electron operator of ``mol`` holds an effective core potential or a pseudopotential, with or
+    without core electrons; None where it holds none.  Such an operator is not partitioned between
+    atoms: a file of the state declares its pair density unavailable and carries these lines, so no
+    basin interaction energy is computed from it.'''
+    ecpbas = getattr(mol, '_ecpbas', None)
+    ecp_atoms = set(int(a) for a in ecpbas[:, gto.mole.ATOM_OF]) if ecpbas is not None and len(ecpbas) else set()
+    pseudo = getattr(mol, '_pseudo', None) or {}
+    if not ecp_atoms and not pseudo:
+        return None
+    rows = []
+    for i in range(mol.natm):
+        kind = mol.atom_symbol(i)
+        if i in ecp_atoms:
+            rows.append((kind, 'SGP-ECP', _potential_name(getattr(mol, 'ecp', None), kind, 'ECP')))
+        elif kind in pseudo or mol.atom_pure_symbol(i) in pseudo:
+            rows.append((kind, 'GTH', _potential_name(getattr(mol, 'pseudo', None), kind, 'GTH')))
+        elif mol.atom_charge(i) == 0:
+            rows.append((kind, 'GHOST', 'none'))
+        else:
+            rows.append((kind, 'ALL', 'ALLELECTRON'))
+    return rows
+
+
 def virial_ratio(mol, energy, dm, ext_fields=None, edf_primitives=None, calculation=None):
     r'''``-V/T = (T - E)/T`` of a state of ``mol`` with total energy ``E`` and spin-summed AO density
     ``dm``, ``T`` being the kinetic energy of ``-1/2 nabla^2``; ``None`` where the state has none: an

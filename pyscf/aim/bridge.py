@@ -23,6 +23,7 @@ Direct in-memory ``ctypes`` bridge between PySCF wavefunctions (`SCF`, `FCI`,
 import ctypes
 from ctypes import c_char_p, c_double, c_int32, c_int64, c_void_p, POINTER
 import os
+import sys
 import tempfile
 import threading
 import warnings
@@ -34,6 +35,7 @@ from pyscf import lib
 from pyscf import scf
 from pyscf import mcscf
 from pyscf import fci
+from pyscf.data.elements import ELEMENTS
 from pyscf.tools import aim_operator
 from pyscf.tools import aimh5_format
 from pyscf.tools import wfx_format
@@ -130,14 +132,54 @@ class AIMCellClosureError(RuntimeError):
         self.n_cell = n_cell
 
 
-class AIMHeldNucleusError(RuntimeError):
-    '''A nucleus has no density maximum of its own within 0.3 bohr (AIM CONVENTIONS.md, K3):
-    it lies in the basin of another maximum, so no atomic table and no basin interaction
-    energies are given.  ``atoms`` lists ``(index, name, position, nearest maximum, distance)``
-    for each such nucleus, the last two None when no maximum is listed.
+def _non_nuclear_text(maxima):
+    return '; '.join(
+        f'the density has a maximum at no nucleus, at ({p[0]:.6f}, {p[1]:.6f}, {p[2]:.6f}) bohr, '
+        f'density {rho:.6e} e/bohr^3' for p, rho in maxima)
+
+
+# What `aim run` does with such a maximum.  AIM 1.2.0 drops some real, weak ones; 1.3.0 keeps them all.
+_AIM_RUN_MAXIMA = (
+    "AIM 1.2.0's `aim run` on an exported file (export_wfx or export_h5) gives each maximum a basin "
+    'of its own except for some very weak ones; AIM 1.3.0 will keep these maxima too.')
+
+# With a pseudopotential no basin interaction energy is given, and what is given is of the valence density.
+_NO_BIE_PSEUDOPOTENTIAL = (
+    'No basin interaction energies: at least one atom has a pseudopotential, whose one-electron operator is not '
+    'partitioned.')
+_VALENCE_KINETIC = 'Kinetic integrals and L(Omega) are those of the valence density.'
+_RESTORED_KINETIC = (
+    'Kinetic integrals are those of the valence density; L(Omega) is that of the density with the restored core.')
+_UNVERIFIED_CORE = (
+    'The library could not verify the region around a replaced core; compare the sum of N with the number of '
+    'electrons.')
+
+
+class AIMNonNuclearMaximumError(RuntimeError):
+    '''The density has a maximum at no nucleus (Li2 has one at the bond midpoint).  The
+    atom-by-atom integration would spread its electrons over the atoms on no topological
+    ground, so no atomic table and no basin interaction energies are given.  ``maxima``
+    lists ``(position, density)`` for each such maximum.
     '''
 
-    def __init__(self, atoms, radius):
+    def __init__(self, maxima, aim_run=True):
+        super().__init__(
+            'AIM: no atomic basins for this wavefunction: ' + _non_nuclear_text(maxima) +
+            '. The atom-by-atom integration would spread its electrons over the atoms on no '
+            'topological ground. No atomic table and no basin interaction energies are given.' +
+            (' ' + _AIM_RUN_MAXIMA if aim_run else ''))
+        self.maxima = maxima
+
+
+class AIMHeldNucleusError(RuntimeError):
+    '''An all-electron nucleus has no density maximum of its own within 0.3 bohr (AIM CONVENTIONS.md, K3):
+    it lies in the basin of another maximum, so no atomic table and no basin interaction
+    energies are given.  ``atoms`` lists ``(index, name, position, nearest maximum, distance)``
+    for each such nucleus, the last two None when no maximum is listed, and ``maxima`` the
+    density maxima at no nucleus as :class:`AIMNonNuclearMaximumError` does.
+    '''
+
+    def __init__(self, atoms, radius, maxima=(), aim_run=True):
         lines = []
         for _, name, xyz, peak, distance in atoms:
             line = (f'atom {name} at ({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) bohr has no density '
@@ -148,15 +190,65 @@ class AIMHeldNucleusError(RuntimeError):
                 line += (f'; the nearest maximum is at ({peak[0]:.6f}, {peak[1]:.6f}, {peak[2]:.6f}) bohr, '
                          f'{distance:.6f} bohr away')
             lines.append(line)
+        if maxima:
+            lines.append(_non_nuclear_text(maxima))
         super().__init__(
             'AIM: no atomic basins for this wavefunction: ' + '; '.join(lines) +
-            f'. Each nucleus needs a maximum of its own within {radius:g} bohr. No atomic table and no '
-            'basin interaction energies are given; `aim run` on an exported file (export_wfx or '
-            'export_h5) reports the multinuclear basin.')
+            f'. Each all-electron nucleus needs a maximum of its own within {radius:g} bohr. No atomic table and no '
+            'basin interaction energies are given.' +
+            ('' if not aim_run else ' ' + (_AIM_RUN_MAXIMA if maxima else
+             '`aim run` on an exported file (export_wfx or export_h5) reports the multinuclear basin.')))
         self.atoms = atoms
+        self.maxima = list(maxima)
+
+
+class AIMNoShellError(RuntimeError):
+    '''A core replaced by a pseudopotential or ECP has no shell toward another nucleus: the valence density (without
+    the core densities that are put back) has no maximum on the line to it within min(2.2, 0.48 d) bohr of the
+    core, d the distance.  ``atoms`` lists ``(index, index of the other nucleus, reach in bohr)``.
+    '''
+
+    def __init__(self, atoms, symbols):
+        super().__init__('\n'.join(
+            ["AIM: No atomic table: the valence density alone does not have the molecule's basins; use an "
+             'all-electron calculation.'] +
+            [f'{symbols[a]} (centre {a + 1}): no density maximum on the line to {symbols[b]} (centre {b + 1}) within '
+             f'{reach:.3f} bohr.' for a, b, reach in atoms]))
+        self.atoms = list(atoms)
+
+
+class AIMSeparateShellError(RuntimeError):
+    '''The shell of a replaced core that is put back as a core density has a density maximum of its own.  libaim
+    1.2.0 knows one maximum per nucleus and cannot give that shell to its atom.  ``atoms`` lists their indices.
+    '''
+
+    def __init__(self, atoms, symbols):
+        super().__init__('\n'.join(
+            f'AIM: No atomic table: the shell of {symbols[a]} (centre {a + 1}) is separate from its restored core; '
+            'AIM 1.2.0 cannot assign it; use an all-electron calculation.' for a in atoms))
+        self.atoms = list(atoms)
+
+
+class AIMNotZeroFluxError(RuntimeError):
+    '''Next to a replaced core the basin surfaces are not zero-flux surfaces of the density: |L(Omega)| of some
+    basin exceeds 1e-4 hartree.  ``atoms`` lists ``(index, L)`` of those basins.
+    '''
+
+    def __init__(self, atoms, symbols):
+        super().__init__('\n'.join(
+            ['AIM: No atomic table: the basin surfaces are not zero-flux surfaces of the density: |L(Omega)| exceeds '
+             '1e-4 hartree.'] +
+            [f'{symbols[a]} (centre {a + 1}): L(Omega) = {value:.2E} hartree.' for a, value in atoms] +
+            ['A core is replaced by a pseudopotential, and the surfaces around it cannot be placed reliably.',
+             'Use an all-electron calculation (AIM-III).']))
+        self.atoms = list(atoms)
 
 
 AIM_HOST_REFUSED = -101  # lib/aim/aim_host_basins.c
+AIM_HOST_NO_SHELL = -102
+AIM_HOST_NOT_ZERO_FLUX = -103
+AIM_HOST_SEPARATE_SHELL = -104
+AIM_HOST_FLUX_LIMIT = 1e-4  # hartree, HOST_FLUX_LIMIT there
 
 AIM_CP_DEGENERATE = 0
 AIM_CP_ATTRACTOR = 1
@@ -248,13 +340,20 @@ def _check_libaim_layout(dll):
                 f'{mirror} here, {list(built[:n])} in the library); rebuild pyscf/lib')
 
 
+AIM_HOST_ADAPTER_VERSION = 5  # aim_host_adapter_version of lib/aim/aim_host_basins.c
+
+
 def _check_libaim_adapter(dll):
-    '''Refuse a ``libaim`` built before the host adapter checked that every nucleus has a
-    density maximum: it would ignore the new arguments and give an atomic table where none
-    exists.'''
-    if not hasattr(dll, 'aim_host_nucleus_radius'):
+    '''Refuse a ``libaim`` built before the last change of the host adapter's arguments: it
+    would ignore the new ones and give an atomic table where none exists.'''
+    version = None
+    if hasattr(dll, 'aim_host_adapter_version'):
+        dll.aim_host_adapter_version.argtypes = []
+        dll.aim_host_adapter_version.restype = c_int32
+        version = int(dll.aim_host_adapter_version())
+    if version != AIM_HOST_ADAPTER_VERSION:
         raise RuntimeError(
-            f'{dll._name} was built before the nucleus check of the host adapter; rebuild '
+            f'{dll._name} was built before the maxima checks of the host adapter; rebuild '
             'pyscf/lib with -DENABLE_AIM=ON')
 
 
@@ -400,6 +499,8 @@ def _bind_libaim(dll):
     dll.aim_eval_maxwell_fields_batch.restype = c_int32
 
     # 8. Basin + BIE integration
+    dll.aim_wfn_pair_density_unavailable.argtypes = [c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    dll.aim_wfn_pair_density_unavailable.restype = c_int32
     dll.aim_wfn_xc_info.argtypes = [c_void_p, _p_i32, _p_f64, _p_f64]
     dll.aim_wfn_xc_info.restype = c_int32
     dll.aim_wfn_set_xc_metadata.argtypes = [c_void_p, c_int32, c_double, c_double]
@@ -410,11 +511,15 @@ def _bind_libaim(dll):
     # nucleus has been matched to a maximum of the critical-point list.  Arguments:
     # ctx, wfn, Z[natom], xyz[3*natom], compute_bie, sym_mode, unfold_full_orbit,
     # atoms_out, n_unique_out, delta_pair_out, summary_out4, report_out9[9*natom],
-    # n_unconverged_out, atomic_number[natom], n_cps, cps, nucleus_gap_out[4*natom].
+    # n_unconverged_out, atomic_number[natom], core_replaced[natom], n_edf, edf_atom[n_edf], edf_type[n_edf],
+    # edf_exp[n_edf], edf_coeff[n_edf], n_cps, cps, nucleus_gap_out[4*natom], max_extra, extra_out[4*max_extra],
+    # n_extra_out, shell_toward_out[natom], shell_depth_out[natom],
+    # shell_apart_out[natom], checks_only.
     dll.aim_host_integrate_basins.argtypes = [
         c_void_p, c_void_p, _p_f64, _p_f64, c_int32, c_int32, c_int32,
         POINTER(AIMAtomResult), _p_i32, _p_f64, _p_f64, _p_f64, _p_i32,
-        _p_i32, c_int32, POINTER(AIMCP), _p_f64,
+        _p_i32, _p_i32, c_int32, _p_i32, _p_i32, _p_f64, _p_f64, c_int32, POINTER(AIMCP), _p_f64,
+        c_int32, _p_f64, _p_i32, _p_i32, _p_f64, _p_i32, c_int32,
     ]
     dll.aim_host_integrate_basins.restype = c_int32
     dll.aim_host_nucleus_radius.argtypes = []
@@ -1941,8 +2046,11 @@ class AIM:
     def bie_available(self):
         '''False when the data of this wavefunction do not determine the pair density
         (for instance fractional occupations without a 2-RDM, or spinor rows without
-        explicit cumulant modes): ``libaim`` then computes no BIE quantity.
+        explicit cumulant modes), or when a pseudopotential or ECP is part of the
+        one-electron operator, which is not partitioned: no BIE quantity is computed.
         '''
+        if self._has_pseudopotential():
+            return False
         dll = _require_libaim()
         tier = c_int32(0)
         rc = int(dll.aim_wfn_xc_info(self._ptr, ctypes.byref(tier), None, None))
@@ -1973,8 +2081,9 @@ class AIM:
         have_u = not want_u or self.bie_available
         if not have_u:
             u_bie[:] = np.nan
-            warnings.warn('AIM: the pair density is undetermined; u_bie is NaN',
-                          RuntimeWarning, stacklevel=2)
+            why = (f'{_NO_BIE_PSEUDOPOTENTIAL} u_bie is NaN' if self._has_pseudopotential()
+                   else 'the pair density is undetermined; u_bie is NaN')
+            warnings.warn(f'AIM: {why}', RuntimeWarning, stacklevel=2)
 
         rc = int(dll.aim_eval_maxwell_fields_batch(
             self._ctx.ptr,
@@ -2077,29 +2186,84 @@ class AIM:
             raise RuntimeError(f'aim_trace_bond_path failed ({n_pts})')
         return {'path_xyz': path[:n_pts].copy(), 'terminal_atom': int(term_atom.value)}
 
+    def _wfx3_sections(self, *tags):
+        '''The numbers of the given sections of the WFX that libaim writes for the
+        loaded wavefunction, None for a section it does not have.'''
+        dll = _require_libaim()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'nuclei.wfx')
+            rc = int(dll.aim_wfn_write_wfx3(self._ptr, path.encode('utf-8')))
+            if rc != AIM_OK:
+                raise RuntimeError(f'aim_wfn_write_wfx3 failed ({rc})')
+            with open(path, encoding='utf-8') as fh:
+                text = fh.read()
+        out = []
+        for tag in tags:
+            if f'<{tag}>' not in text:
+                out.append(None)
+                continue
+            body = text.split(f'<{tag}>', 1)[1].split(f'</{tag}>', 1)[0]
+            out.append(np.array([float(x.replace('D', 'E')) for x in body.split()]))
+        return out
+
     def _nuclear_framework(self):
         '''``(Z, xyz_bohr)`` of the loaded wavefunction, for the atom records of the
         host basin integration.
         '''
         if self._nuclei is None:
-            dll = _require_libaim()
-            with tempfile.TemporaryDirectory() as tmp:
-                path = os.path.join(tmp, 'nuclei.wfx')
-                rc = int(dll.aim_wfn_write_wfx3(self._ptr, path.encode('utf-8')))
-                if rc != AIM_OK:
-                    raise RuntimeError(f'aim_wfn_write_wfx3 failed ({rc})')
-                with open(path, encoding='utf-8') as fh:
-                    text = fh.read()
-
-            def _section(tag):
-                body = text.split(f'<{tag}>', 1)[1].split(f'</{tag}>', 1)[0]
-                return np.array([float(x.replace('D', 'E')) for x in body.split()])
-
-            self._nuclei = (
-                _section('Nuclear Charges'),
-                _section('Nuclear Cartesian Coordinates').reshape(-1, 3),
-            )
+            z_arr, xyz_arr = self._wfx3_sections('Nuclear Charges', 'Nuclear Cartesian Coordinates')
+            self._nuclei = (z_arr, xyz_arr.reshape(-1, 3))
         return self._nuclei
+
+    def _core_replaced(self, z_arr):
+        '''0 for an all-electron centre, 1 for one whose core electrons (at least one) a
+        pseudopotential or ECP replaced and the model core of the EDF section puts back, 2 for
+        one that goes without them.  A potential that replaces no electron counts as
+        all-electron.  A loaded file tells only which cores are put back: libaim keeps
+        no atomic numbers, so a core left out is not seen there.'''
+        edf = self._wfx3_sections('EDF Primitive Centers')[0]
+        mol = self.mol
+        replaced = np.zeros(len(z_arr), dtype=np.int32)
+        if mol is not None and mol.natm == len(z_arr):
+            replaced[[mol.atom_nelec_core(i) > 0 for i in range(mol.natm)]] = 2
+        if edf is not None:
+            replaced[np.rint(edf).astype(int) - 1] = 1
+        return replaced
+
+    def _edf_primitives(self):
+        '''``(atom, type, exponent, coefficient)`` of the core densities in the loaded
+        wavefunction, atoms counted from 0; empty arrays without any.'''
+        atom, ptype, exponent, coefficient = self._wfx3_sections(
+            'EDF Primitive Centers', 'EDF Primitive Types', 'EDF Primitive Exponents', 'EDF Primitive Coefficients')
+        if atom is None:
+            return (np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32), np.zeros(0), np.zeros(0))
+        return (np.rint(atom).astype(np.int32) - 1, np.rint(ptype).astype(np.int32),
+                np.asarray(exponent, dtype=np.float64), np.asarray(coefficient, dtype=np.float64))
+
+    def _has_pseudopotential(self, replaced=None):
+        '''Whether a pseudopotential or ECP is part of the one-electron operator, whether or not
+        it replaces a core electron (a loaded file says it by its records, which libaim reads as
+        the reason for no pair density, or by a replaced core).'''
+        mol = self.mol
+        if mol is not None and (getattr(mol, '_ecp', None) or getattr(mol, '_pseudo', None)):
+            return True
+        if mol is None:
+            reason = ctypes.create_string_buffer(96)
+            if (_require_libaim().aim_wfn_pair_density_unavailable(self._ptr, reason, len(reason)) > 0
+                    and reason.value in (b'pseudopotential', b'effective_core_potential')):
+                return True
+        if replaced is None:
+            replaced = self._core_replaced(self._nuclear_framework()[0])
+        return bool(np.any(replaced))
+
+    def _element_symbols(self, z_arr):
+        if self.mol is not None and self.mol.natm == len(z_arr):
+            return [self.mol.atom_pure_symbol(i) for i in range(self.mol.natm)]
+        return [ELEMENTS[min(max(int(round(z)), 0), len(ELEMENTS) - 1)] for z in z_arr]
+
+    def _log_note(self, line):
+        if self.mol is not None:
+            lib.logger.note(self.mol, '%s', line)
 
     def _nuclear_identities(self, z_arr):
         '''For the nucleus check: a number per centre, 0 for one without a positive charge
@@ -2136,9 +2300,28 @@ class AIM:
         needs a density maximum of its own within 0.3 bohr (ghost and point-charge
         centres are none).  Where one has none, the call raises
         :class:`AIMHeldNucleusError` before any integration; ``aim run`` on the
-        exported file gives the basin table with the multinuclear basin.  The
-        maxima come from the critical-point search, which this call therefore runs
-        (``host_basin`` is 0 in every entry and is not an assignment).
+        exported file gives the basin table with the multinuclear basin.  A density
+        maximum that belongs to no nucleus (Li2 has one) raises
+        :class:`AIMNonNuclearMaximumError` likewise; ``aim run`` of AIM 1.2.0 gives it
+        a basin of its own except for some very weak ones.  The maxima come from the
+        critical-point search, which this call therefore runs (``host_basin`` is 0 in
+        every entry and is not an assignment).
+
+        A core that a pseudopotential or ECP replaces (at least one electron) needs no
+        maximum of its own, and maxima within min(2.2, 0.48 d) bohr of it, d the
+        distance to the nearest other nucleus, are its shell.  Before any integration
+        it needs a shell of the valence density toward every other nucleus
+        (:class:`AIMNoShellError`; the core densities that are put back are left out,
+        or their maximum at the nucleus would pass the test); a core that is put back
+        as a core density (the default for an ECP) must also have no maximum of its
+        own apart from the one at the nucleus
+        (:class:`AIMSeparateShellError`; the library cannot give such a shell to its
+        atom).  After it, every |L(Omega)| must stay within 1e-4 hartree
+        (:class:`AIMNotZeroFluxError`), and a table that passes is not certified where
+        the library marks it not converged.  With any pseudopotential or ECP no basin
+        interaction energy is computed: ``V_BIE``, ``E_BIE`` and ``sum_E_BIE`` are NaN
+        and ``bie_reason`` is 'effective_core_potential'.  ``notes`` holds a line for
+        each replaced core without a maximum and the depth of each shallowest shell.
 
         The result holds ``E_BIE``/``V_BIE`` per atom, ``sum_E_BIE`` and
         ``bie_available`` (False, with NaN energies, when the data do not determine
@@ -2161,36 +2344,102 @@ class AIM:
         xyz_arr, xyz_p = _as_f64_ptr(xyz_arr)
         numbers, names = self._nuclear_identities(z_arr)
         numbers, numbers_p = _as_i32_ptr(numbers)
+        replaced = self._core_replaced(z_arr)
+        pseudo = self._has_pseudopotential(replaced)
+        bie_requested = bool(compute_bie)
+        if pseudo:
+            compute_bie = False  # the operator of a pseudopotential is not partitioned
+        replaced, replaced_p = _as_i32_ptr(replaced)
+        edf_atom, edf_type, edf_exp, edf_coeff = self._edf_primitives()
+        n_edf = len(edf_atom)
+        edf_atom, edf_atom_p = _as_i32_ptr(edf_atom)
+        edf_type, edf_type_p = _as_i32_ptr(edf_type)
+        edf_exp, edf_exp_p = _as_f64_ptr(edf_exp)
+        edf_coeff, edf_coeff_p = _as_f64_ptr(edf_coeff)
         gap = np.zeros((nat, 4), dtype=np.float64)
         n_cps, cps = (_search or self._search_critical_points(max(128, 16 * nat)))[:2]
+        extra = np.zeros((max(int(n_cps), 1), 4), dtype=np.float64)
+        n_extra = c_int32(0)
+        toward = np.full(nat, -1, dtype=np.int32)
+        depth = np.full(nat, -1.0, dtype=np.float64)
+        apart = np.zeros(nat, dtype=np.int32)
 
-        rc = int(dll.aim_host_integrate_basins(
-            self._ctx.ptr,
-            self._ptr,
-            z_p,
-            xyz_p,
-            1 if compute_bie else 0,
-            int(sym_mode),
-            1 if unfold_full_orbit else 0,
-            atoms_c,
-            ctypes.byref(n_uniq),
-            delta_pair.ctypes.data_as(_p_f64),
-            summary.ctypes.data_as(_p_f64),
-            report.ctypes.data_as(_p_f64),
-            ctypes.byref(n_unconv),
-            numbers_p,
-            n_cps,
-            cps,
-            gap.ctypes.data_as(_p_f64),
-        ))
-        _ = (z_arr, xyz_arr, numbers)
+        def host(checks_only):
+            return int(dll.aim_host_integrate_basins(
+                self._ctx.ptr,
+                self._ptr,
+                z_p,
+                xyz_p,
+                1 if compute_bie else 0,
+                int(sym_mode),
+                1 if unfold_full_orbit else 0,
+                atoms_c,
+                ctypes.byref(n_uniq),
+                delta_pair.ctypes.data_as(_p_f64),
+                summary.ctypes.data_as(_p_f64),
+                report.ctypes.data_as(_p_f64),
+                ctypes.byref(n_unconv),
+                numbers_p,
+                replaced_p,
+                n_edf,
+                edf_atom_p,
+                edf_type_p,
+                edf_exp_p,
+                edf_coeff_p,
+                n_cps,
+                cps,
+                gap.ctypes.data_as(_p_f64),
+                extra.shape[0],
+                extra.ctypes.data_as(_p_f64),
+                ctypes.byref(n_extra),
+                toward.ctypes.data_as(_p_i32),
+                depth.ctypes.data_as(_p_f64),
+                apart.ctypes.data_as(_p_i32),
+                checks_only,
+            ))
+
+        rc = AIM_OK
+        if np.any(replaced == 1):
+            rc = host(1)  # the checks before the integration, to say that it can take long
+            if rc == AIM_OK:
+                sys.stderr.write('AIM: a restored core can make the integration take long.\n')
+                sys.stderr.flush()
+        if rc == AIM_OK:
+            rc = host(0)
+        _ = (z_arr, xyz_arr, numbers, replaced, edf_atom, edf_type, edf_exp, edf_coeff)
+        symbols = self._element_symbols(z_arr)
+        xyz = xyz_arr.reshape(-1, 3)
+        if rc == AIM_HOST_NO_SHELL:
+            bare = [(i, int(toward[i]), min(2.2, 0.48 * float(np.linalg.norm(xyz[toward[i]] - xyz[i]))))
+                    for i in range(nat) if toward[i] >= 0 and depth[i] < 0.0]
+            raise AIMNoShellError(bare, symbols)
+        if rc == AIM_HOST_SEPARATE_SHELL:
+            raise AIMSeparateShellError([i for i in range(nat) if apart[i]], symbols)
+        notes = []
+        for i in range(nat):
+            if gap[i, 0] < -2.5:
+                core = f'{self.mol.atom_nelec_core(i)} core' if self.mol is not None else 'core'
+                notes.append(f'{symbols[i]} (centre {i + 1}): {core} electrons are replaced by a pseudopotential; '
+                             'the valence density needs no maximum at this nucleus.')
+        notes += [f'{symbols[i]} (centre {i + 1}): shallowest shell depth {depth[i]:.2f}, toward '
+                  f'{symbols[toward[i]]} (centre {toward[i] + 1}) (maximum over the minimum behind it).'
+                  for i in range(nat) if toward[i] >= 0 and depth[i] >= 0.0]
+        for line in notes:
+            self._log_note(line)
+        aim_run = not np.any(replaced == 2)  # `aim run` on an exported valence density has the same fault
         if rc == AIM_HOST_REFUSED:
-            raise AIMHeldNucleusError(
-                [(i, names[i], xyz_arr.reshape(-1, 3)[i].copy(),
-                  gap[i, 1:].copy() if gap[i, 0] >= 0.0 else None,
-                  float(gap[i, 0]) if gap[i, 0] >= 0.0 else None)
-                 for i in range(nat) if gap[i, 0] != -1.0],
-                float(dll.aim_host_nucleus_radius()))
+            maxima = [(extra[i, :3].copy(), float(extra[i, 3]))
+                      for i in range(min(n_extra.value, extra.shape[0]))]
+            held = [(i, names[i], xyz[i].copy(),
+                     gap[i, 1:].copy() if gap[i, 0] >= 0.0 else None,
+                     float(gap[i, 0]) if gap[i, 0] >= 0.0 else None)
+                    for i in range(nat) if gap[i, 0] != -1.0 and gap[i, 0] > -2.5]
+            if held:
+                raise AIMHeldNucleusError(held, float(dll.aim_host_nucleus_radius()), maxima, aim_run)
+            raise AIMNonNuclearMaximumError(maxima, aim_run)
+        if rc == AIM_HOST_NOT_ZERO_FLUX:
+            raise AIMNotZeroFluxError([(i, float(atoms_c[i].L)) for i in range(nat)
+                                       if not abs(atoms_c[i].L) <= AIM_HOST_FLUX_LIMIT], symbols)
         if rc not in (AIM_OK, AIM_ERR_UNSUPPORTED):
             raise RuntimeError(f'aim_host_integrate_basins failed, {_status_text(rc)}')
         if rc == AIM_ERR_UNSUPPORTED:
@@ -2212,12 +2461,22 @@ class AIM:
                 'n_unconverged_panels': int(report[i, 7]),
                 'converged': bool(report[i, 8]),
             })
+        kinetic = _RESTORED_KINETIC if np.any(replaced == 1) else _VALENCE_KINETIC
+        if pseudo:
+            for atom in atoms:
+                for key in ('V_BIE', 'E_BIE', 'radial_error_E', 'angular_error_E'):
+                    if key in atom:
+                        atom[key] = float('nan')
+            if bie_requested:
+                warnings.warn(f'AIM: {_NO_BIE_PSEUDOPOTENTIAL} {kinetic}', RuntimeWarning, stacklevel=2)
         if n_unconv.value:
             bad = [i for i, a in enumerate(atoms) if a.get('converged') is False]
-            warnings.warn(
-                f'AIM basin integration did NOT converge for atoms {bad} (0-based); their values and the '
-                'sums are not certified', RuntimeWarning, stacklevel=2)
-        return {
+            text = (f'AIM basin integration did NOT converge for atoms {bad} (0-based); their values and the '
+                    'sums are not certified')
+            if np.any(replaced):
+                text += '. ' + _UNVERIFIED_CORE
+            warnings.warn(text, RuntimeWarning, stacklevel=2)
+        result = {
             'converged': n_unconv.value == 0,
             'n_unconverged_atoms': int(n_unconv.value),
             'bie_available': bool(compute_bie) and rc == AIM_OK,
@@ -2227,9 +2486,14 @@ class AIM:
             'sum_N': float(sum(a['N'] for a in atoms)),
             'sum_q': float(sum(a['q'] for a in atoms)),
             'sum_L': float(summary[1]),
-            'sum_E_BIE': float(summary[2]),
+            'sum_E_BIE': float('nan') if pseudo else float(summary[2]),
             'max_abs_L': float(summary[3]),
         }
+        if pseudo:
+            result['bie_reason'] = 'effective_core_potential'
+        if notes:
+            result['notes'] = notes
+        return result
 
     def kernel(
         self,
@@ -2242,7 +2506,8 @@ class AIM:
     ):
         '''Run full critical-point topology + zero-flux basin / 3D BIE integration.
         ``n_theta``, ``n_phi`` and ``n_rad`` are ignored, see :meth:`integrate_basins`.
-        Raises :class:`AIMHeldNucleusError` as that method does.'''
+        Raises :class:`AIMHeldNucleusError` and :class:`AIMNonNuclearMaximumError`
+        as that method does.'''
         search = self._search_critical_points(max(128, 16 * self.natoms))
         topo = self.find_critical_points(_search=search)
         basins = self.integrate_basins(

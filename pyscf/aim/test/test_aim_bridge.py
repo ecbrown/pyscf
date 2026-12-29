@@ -37,6 +37,8 @@ import functools
 import hashlib
 import os
 import re
+import shutil
+import subprocess
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 try:
     _rt_dll = ctypes.CDLL(None)
@@ -66,6 +68,10 @@ from pyscf.aim import (
     AIMCP,
     AIMCellClosureError,
     AIMHeldNucleusError,
+    AIMNonNuclearMaximumError,
+    AIMNoShellError,
+    AIMNotZeroFluxError,
+    AIMSeparateShellError,
     AIMCrystal,
     AIM_FMT_H5,
     AIM_FMT_WFX_3_0,
@@ -516,6 +522,39 @@ B    I
                 self.assertLess(drho_sa, 1e-12)
                 self.assertGreater(drho_ss, 5e-7)
 
+                if R < 3.0:
+                    # At 2.60 bohr both states have a maximum at no nucleus between the atoms (the released aim
+                    # finds 3 attractors and 2 bond critical points), which the atom-by-atom integration gives no
+                    # basin of its own: the bridge refuses them, whichever handle they come from.
+                    wfx_path = os.path.join(td, f'b2_anion_r_{R:.2f}.wfx')
+                    aim_sa.export_wfx(wfx_path)
+                    dm1_list, _ = mc_pi.fcisolver.states_make_rdm12(mc_pi.ci, mc_pi.ncas, mc_pi.nelecas)
+                    rdm1_act = np.einsum('k,kpq->pq', np.asarray(mc_pi.weights, dtype=np.float64), dm1_list)
+                    aim_1rdm = AIM(mc_pi, use_2rdm=False)
+                    _set_explicit_pair_density(aim_1rdm, mc_pi, rdm1_act)
+                    handles = (aim_sa, AIM(mc_q, use_2rdm=True), AIM.from_file(wfx_path), aim_1rdm)
+                    for handle in handles:
+                        with self.assertRaises(AIMNonNuclearMaximumError) as cm:
+                            handle.integrate_basins(**grid_kw)
+                        self.assertEqual(len(cm.exception.maxima), 1)
+                        np.testing.assert_allclose(cm.exception.maxima[0][0], [0.0, 0.0, 0.0], atol=1e-3)
+                    rows[R] = {
+                        'e_2pi_u': float(mc_pi.e_tot),
+                        'e_4sigma_g': float(mc_q.e_tot),
+                        'N_B': None,
+                        'q_B': None,
+                        'N_B_q': None,
+                        'e_bie_2rdm': None,
+                        'e_bie_1rdm': None,
+                        'e_bie_quartet': None,
+                        'drho_sa': drho_sa,
+                        'drho_ss': drho_ss,
+                        'dn_wfx3': None,
+                        'debie_wfx3': None,
+                        'inter_repulsion_cancelled': None,
+                    }
+                    continue
+
                 bas_sa = aim_sa.integrate_basins(**grid_kw)
                 for atom_res in bas_sa['atoms']:
                     self.assertAlmostEqual(atom_res['N'], 5.500, delta=0.002)
@@ -556,16 +595,8 @@ B    I
                 _set_explicit_pair_density(aim_1rdm, mc_pi, rdm1_act)
                 bas_1rdm = aim_1rdm.integrate_basins(**grid_kw)
 
-                # At 2.60 bohr both states have a non-nuclear attractor between the atoms (the released aim
-                # finds 3 attractors and 2 bond critical points).  The per-atom route of the bridge shares its
-                # electrons and reports both basins as not converged: the 5.500 of this bond length are shared
-                # numbers, not certified basin populations.
                 for bas in (bas_sa, bas_q, bas_wfx, bas_1rdm):
-                    if R < 3.0:
-                        self.assertFalse(bas['converged'])
-                        self.assertEqual(bas['n_unconverged_atoms'], 2)
-                    else:
-                        self.assertTrue(bas['converged'])
+                    self.assertTrue(bas['converged'])
 
                 inter_repulsion = None
                 if R >= 8.0:
@@ -603,6 +634,13 @@ B    I
         print('\nB2- SA-CASSCF(7e, 8o) / cc-pVDZ Dissociation Benchmark:')
         for R in bond_lengths:
             rw = rows[R]
+            if rw['N_B'] is None:
+                print(
+                    f"R={R:5.2f} | E(2Pi_u)={rw['e_2pi_u']:.8f} | E(4Sig_g-)={rw['e_4sigma_g']:.8f} | "
+                    f"no atomic table (a maximum at no nucleus) | "
+                    f"|drho_SA|={rw['drho_sa']:.2e} | |drho_SS|={rw['drho_ss']:.2e}"
+                )
+                continue
             ir_str = f"{rw['inter_repulsion_cancelled']:+.6f} (0.25/R={0.25/R:+.6f})" if rw['inter_repulsion_cancelled'] is not None else 'N/A'
             print(
                 f"R={R:5.2f} | E(2Pi_u)={rw['e_2pi_u']:.8f} | E(4Sig_g-)={rw['e_4sigma_g']:.8f} | "
@@ -711,21 +749,33 @@ B    I
             delta=0.01,
         )
 
-        mol_nah = gto.M(
-            atom='Na 0 0 0; H 0 0 3.566',
-            unit='Bohr',
-            basis={'Na': 'lanl2dz', 'H': 'cc-pvdz'},
-            ecp={'Na': 'lanl2dz'},
-            cart=False,
-            verbose=0,
-        )
-        mf_nah = scf.RHF(mol_nah).set(conv_tol=1e-12).run()
-        aim_edf = AIM(mf_nah, restore_ecp_edf=True)
-        cp_na = aim_edf.refine_cp([0.0, 0.0, 0.0])
-        self.assertEqual(cp_na['signature'], -3)
-        bas_nah = aim_edf.integrate_basins(compute_bie=False)
-        self.assertAlmostEqual(bas_nah['sum_N'], 12.0, delta=0.02)
-        self.assertGreater(bas_nah['atoms'][0]['q'], 0.7)
+        # NaH with the ECP core restored (EDF).  With LANL2DZ the valence density has no shell of Na toward H, so
+        # its basins are not those of the molecule and no table is given; with CRENBL it has one.
+        for ecp in ('lanl2dz', 'crenbl'):
+            mol_nah = gto.M(
+                atom='Na 0 0 0; H 0 0 3.566',
+                unit='Bohr',
+                basis={'Na': ecp, 'H': 'cc-pvdz'},
+                ecp={'Na': ecp},
+                cart=False,
+                verbose=0,
+            )
+            mf_nah = scf.RHF(mol_nah).set(conv_tol=1e-12).run()
+            aim_edf = AIM(mf_nah, restore_ecp_edf=True)
+            cp_na = aim_edf.refine_cp([0.0, 0.0, 0.0])
+            self.assertEqual(cp_na['signature'], -3)
+            grids = dft.gen_grid.Grids(mol_nah).build()
+            rho_na = aim_edf.eval_density(grids.coords, deriv=0, need_kin=False)['rho']
+            self.assertAlmostEqual(float(np.dot(grids.weights, rho_na)), 12.0, delta=0.02)
+            if ecp == 'lanl2dz':
+                no_shell = r'Na \(centre 1\): no density maximum on the line to H'
+                with self.assertRaisesRegex(AIMNoShellError, no_shell) as cm:
+                    aim_edf.integrate_basins(compute_bie=False)
+                self.assertEqual([a[:2] for a in cm.exception.atoms], [(0, 1)])
+                continue
+            bas_nah = aim_edf.integrate_basins(compute_bie=False)
+            self.assertAlmostEqual(bas_nah['sum_N'], 12.0, delta=0.02)
+            self.assertGreater(bas_nah['atoms'][0]['q'], 0.7)
 
         with tempfile.TemporaryDirectory() as td:
             edf_wfx = os.path.join(td, 'nah_ecp_edf.wfx')
@@ -811,6 +861,130 @@ B    I
                 for i, charge, n_el in zip(order, (1.0, 9.0), (0.363886, 9.636114)):
                     self.assertEqual(res['atoms'][i]['Z'], charge)
                     self.assertAlmostEqual(res['atoms'][i]['N'], n_el, delta=1e-4)
+
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_a_density_maximum_at_no_nucleus_is_refused(self):
+        # Li2 at 5.05 bohr has a maximum at the bond midpoint (0.013835 e/bohr^3): the atom-by-atom
+        # integration would spread its electrons over the two atoms on no topological ground, so no
+        # table is given
+        mol = gto.M(atom='Li 0 0 0; Li 0 0 5.05', basis='cc-pvtz', unit='Bohr', verbose=0)
+        w = AIM(scf.RHF(mol).run(conv_tol=1e-11))
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 'li2.wfx')
+            w.export_wfx(path)
+            for call in (w.integrate_basins, w.kernel, AIM.from_file(path).integrate_basins):
+                with self.subTest(call=call):
+                    with self.assertRaises(AIMNonNuclearMaximumError) as cm:
+                        call(compute_bie=False)
+                    self.assertEqual(len(cm.exception.maxima), 1)
+                    xyz, rho = cm.exception.maxima[0]
+                    np.testing.assert_allclose(xyz, [0.0, 0.0, 2.525], atol=1e-3)
+                    self.assertAlmostEqual(rho, 0.013835, delta=1e-5)
+                    self.assertIn('maximum at no nucleus', str(cm.exception))
+                    self.assertIn('`aim run`', str(cm.exception))
+
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_next_to_a_replaced_core_a_table_needs_shells_and_zero_flux_surfaces(self):
+        def rhf(atom, basis, ecp):
+            mol = gto.M(atom=atom, basis=basis, ecp=ecp, unit='Bohr', verbose=0)
+            return scf.RHF(mol).run(conv_tol=1e-11)
+
+        # HCl with the LANL2DZ core of Cl put back (the default): the shell of Cl keeps a maximum of its own,
+        # which libaim 1.2.0 cannot give to its atom
+        mf = rhf('Cl 0 0 0; H 0 0 2.409', 'lanl2dz', 'lanl2dz')
+        w = AIM(mf)
+        for call in (w.integrate_basins, w.kernel):
+            with self.subTest(call=call.__name__):
+                with self.assertRaisesRegex(AIMSeparateShellError, r'the shell of Cl \(centre 1\) is separate') as cm:
+                    call(compute_bie=False)
+                self.assertEqual(cm.exception.atoms, [0])
+        # the same without its core: the shells are there, but the basin surfaces are not zero-flux surfaces
+        with self.assertRaisesRegex(AIMNotZeroFluxError, r'Cl \(centre 1\): L\(Omega\) = ') as cm:
+            AIM(mf, restore_ecp_edf=False).integrate_basins(compute_bie=False)
+        self.assertGreater(abs(cm.exception.atoms[0][1]), 1e-4)
+
+        # HBr with the LANL2DZ core of Br put back: the valence density has no shell of Br toward H, and the maximum
+        # of the core that is put back does not count as one
+        mf = rhf('Br 0 0 0; H 0 0 2.673', 'lanl2dz', 'lanl2dz')
+        with self.assertRaisesRegex(AIMNoShellError, r'Br \(centre 1\): no density maximum on the line to H') as cm:
+            AIM(mf).integrate_basins(compute_bie=False)
+        self.assertEqual([a[:2] for a in cm.exception.atoms], [(0, 1)])
+
+        # NaH without the core of Na: no shell of Na toward H
+        mf = rhf('Na 0 0 0; H 0 0 3.566', {'Na': 'lanl2dz', 'H': 'cc-pvdz'}, {'Na': 'lanl2dz'})
+        with self.assertRaisesRegex(AIMNoShellError, r'Na \(centre 1\): no density maximum on the line to H') as cm:
+            AIM(mf, restore_ecp_edf=False).integrate_basins(compute_bie=False)
+        self.assertEqual([a[:2] for a in cm.exception.atoms], [(0, 1)])
+
+        # HF with an ECP on F and STO-3G on H: the proton, whose potential replaces nothing, has no maximum
+        mf = rhf('F 0 0 0; H 0 0 1.7328', {'F': 'stuttgart', 'H': 'sto-3g'}, {'F': 'stuttgart'})
+        with self.assertRaisesRegex(AIMHeldNucleusError, 'atom H2 .* has no density maximum of its own'):
+            AIM(mf, restore_ecp_edf=False).integrate_basins(compute_bie=False)
+
+        # the Mg atom with its LANL2DZ core put back: the table is given and no basin interaction energy is
+        mf = rhf('Mg 0 0 0', 'lanl2dz', 'lanl2dz')
+        with self.assertWarnsRegex(RuntimeWarning, 'at least one atom has a pseudopotential'):
+            res = AIM(mf).integrate_basins()
+        self.assertEqual(res['bie_reason'], 'effective_core_potential')
+        self.assertTrue(np.isnan(res['sum_E_BIE']) and np.isnan(res['atoms'][0]['E_BIE']))
+        self.assertAlmostEqual(res['atoms'][0]['N'], 12.0, delta=1e-4)
+
+        # H2 with ccECP, whose potential replaces no electron: both nuclei keep their maxima and the table is
+        # given; the pseudopotential is part of the operator, so no basin interaction energy is
+        mf = rhf('H 0 0 0; H 0 0 1.4', 'ccecp-ccpvdz', 'ccecp')
+        w = AIM(mf)
+        self.assertFalse(w.bie_available)
+        with self.assertWarnsRegex(RuntimeWarning, 'No basin interaction energies'):
+            res = w.integrate_basins()
+        self.assertTrue(res['converged'])
+        self.assertFalse(res['bie_available'])
+        self.assertEqual(res['bie_reason'], 'effective_core_potential')
+        self.assertTrue(np.isnan(res['sum_E_BIE']))
+        for atom in res['atoms']:
+            self.assertAlmostEqual(atom['N'], 1.0, delta=1e-4)
+            self.assertTrue(np.isnan(atom['V_BIE']) and np.isnan(atom['E_BIE']))
+
+        # an exported state says that a potential is in the operator: no reader computes an energy from it
+        with tempfile.TemporaryDirectory() as td:
+            exports = [os.path.join(td, name) for name in ('bridge.wfx', 'object.wfx', 'bridge.aimh5')]
+            w.export_wfx(exports[0])
+            wfx_format.write_wfx(exports[1], mf)
+            w.export_h5(exports[2])
+            for path in exports:
+                with self.subTest(export=os.path.basename(path)):
+                    if path.endswith('.wfx'):
+                        with open(path, encoding='utf-8') as fh:
+                            text = fh.read()
+                        self.assertIn('<AIM Potential Family>', text)
+                        self.assertIn('<AIM Pair Density Unavailable>', text)
+                    loaded = AIM.from_file(path)
+                    self.assertFalse(loaded.bie_available)
+                    with self.assertWarnsRegex(RuntimeWarning, 'No basin interaction energies'):
+                        res = loaded.integrate_basins()
+                    self.assertEqual(res['bie_reason'], 'effective_core_potential')
+                    self.assertTrue(np.isnan(res['sum_E_BIE']))
+                    self.assertAlmostEqual(res['atoms'][0]['N'], 1.0, delta=1e-4)
+
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_the_command_line_refuses_energies_of_an_exported_potential_state(self):
+        aim_bin = os.environ.get('AIM_BIN') or shutil.which('aim')
+        version = subprocess.run([aim_bin, '--version'], capture_output=True, text=True).stdout if aim_bin else ''
+        found = re.match(r'aim (\d+)\.(\d+)', version)
+        if not found or (int(found[1]), int(found[2])) < (1, 2):
+            self.skipTest('no aim command line of release 1.2.0 or later (AIM_BIN, PATH)')
+        mol = gto.M(atom='H 0 0 0; H 0 0 1.4', basis='ccecp-ccpvdz', ecp='ccecp', unit='Bohr', verbose=0)
+        mf = scf.RHF(mol).run(conv_tol=1e-11)
+        with tempfile.TemporaryDirectory() as td:
+            wfx = os.path.join(td, 'from_wfx.wfx')
+            h5 = os.path.join(td, 'from_h5.aimh5')
+            AIM(mf).export_wfx(wfx)
+            AIM(mf).export_h5(h5)
+            for path in (wfx, h5):
+                with self.subTest(export=os.path.basename(path)):
+                    done = subprocess.run([aim_bin, 'run', path, '--bie', 'on', '--cpus', '1'], cwd=td,
+                                          capture_output=True, text=True, timeout=900)
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn('the pair density is unavailable (pseudopotential)', done.stdout + done.stderr)
 
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_crystal_cells_refused_or_unclassified_by_libaim(self):
