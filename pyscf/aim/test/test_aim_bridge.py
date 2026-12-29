@@ -65,6 +65,7 @@ from pyscf.aim import (
     AIM,
     AIMCP,
     AIMCellClosureError,
+    AIMHeldNucleusError,
     AIMCrystal,
     AIM_FMT_H5,
     AIM_FMT_WFX_3_0,
@@ -751,6 +752,20 @@ B    I
 
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_asymmetric_density_on_symmetric_frame_is_not_copied(self):
+        # H2+ with STO-3G on H1 and 6-31G on H2, 4 angstrom apart: both protons keep a density maximum and
+        # the electron is mostly on H2, so a basin copied from the other proton would be wrong.  `aim run`
+        # on the exported file and a quadrature of the PySCF integrals give the same populations.
+        mol = gto.M(atom='H1 0 0 -2; H2 0 0 2', unit='Angstrom', basis={'H1': 'sto-3g', 'H2': '6-31g'},
+                    charge=1, spin=1, verbose=0)
+        res = AIM(scf.UHF(mol).run(conv_tol=1e-12)).integrate_basins(compute_bie=False)
+        self.assertTrue(res['converged'])
+        self.assertEqual(res['n_unique_computed'], 2)
+        self.assertAlmostEqual(res['atoms'][0]['N'], 0.00236335, delta=1e-4)
+        self.assertAlmostEqual(res['atoms'][1]['N'], 0.99763665, delta=1e-4)
+        self.assertAlmostEqual(res['sum_N'], 1.0, delta=1e-4)
+
+        # 20 bohr apart with the electron on H1: the density has no maximum at H2's nucleus, which lies in
+        # the basin of H1, so there is no table (a row for H2 would be an empty basin of charge +1)
         mol = gto.M(atom='H 0 0 -10; H 0 0 10', unit='Bohr', basis='sto-3g',
                     charge=1, spin=1, verbose=0)
         mf = scf.ROHF(mol)
@@ -759,24 +774,43 @@ B    I
         mf.mo_occ = np.array([1.0, 0.0])
         mf.mo_energy = np.zeros(2)
         mf.e_tot = 0.0
-        w = AIM(mf, use_2rdm=False)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter('always')
-            res = w.integrate_basins(compute_bie=False)
-        # H1 carries no electron, so the density has no maximum at its nucleus. AIM 0.0.2 dropped
-        # Gaussian factors below exp(-60), which left a zero density around H1 here, and reported both
-        # basins converged. AIM 1.2.0 keeps the tail of the H0 density: H1 is not an attractor and the
-        # basins are not certified, with the populations unchanged. (`aim run` reports H1 as an
-        # unassigned nucleus of this state.)
-        runtime = [c for c in caught if issubclass(c.category, RuntimeWarning)]
-        self.assertEqual(len(runtime), 1)
-        self.assertIn('did NOT converge for atoms [0, 1]', str(runtime[0].message))
-        self.assertEqual(res['n_unique_computed'], 2)
-        self.assertAlmostEqual(res['atoms'][0]['N'], 1.0, delta=1e-4)
-        self.assertAlmostEqual(res['atoms'][1]['N'], 0.0, delta=1e-4)
-        self.assertAlmostEqual(res['sum_N'], 1.0, delta=1e-4)
-        self.assertFalse(res['converged'])
-        self.assertEqual(res['n_unconverged_atoms'], 2)
+        with self.assertRaisesRegex(AIMHeldNucleusError, 'atom H2 .* has no density maximum of its own'):
+            AIM(mf, use_2rdm=False).integrate_basins(compute_bie=False)
+
+    @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
+    def test_a_nucleus_without_a_density_maximum_is_refused(self):
+        def rhf(atom, basis, charge=0):
+            mol = gto.M(atom=atom, basis=basis, charge=charge, unit='Bohr', verbose=0)
+            return scf.RHF(mol).run(conv_tol=1e-11)
+
+        # HeH+ at 1.5 bohr and HF in STO-3G: the proton has no density maximum of its own and lies in
+        # the basin of the other atom, so no table is given, in either order of the atoms
+        for atom, charge, name in (('He 0 0 0; H 0 0 1.5', 1, 'H2'), ('H 0 0 1.5; He 0 0 0', 1, 'H1'),
+                                   ('H 0 0 1.7328; F 0 0 0', 0, 'H1'), ('F 0 0 0; H 0 0 1.7328', 0, 'H2')):
+            w = AIM(rhf(atom, 'sto-3g', charge))
+            for call in (w.integrate_basins, w.kernel):
+                with self.subTest(atom=atom, call=call.__name__):
+                    with self.assertRaises(AIMHeldNucleusError) as cm:
+                        call(compute_bie=False)
+                    self.assertEqual([a[1] for a in cm.exception.atoms], [name])
+                    self.assertIn(f'atom {name} ', str(cm.exception))
+                    self.assertIn('`aim run`', str(cm.exception))
+
+        # a wavefunction loaded from its exported file is checked the same way
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 'heh.wfx')
+            AIM(rhf('He 0 0 0; H 0 0 1.5', 'sto-3g', 1)).export_wfx(path)
+            with self.assertRaisesRegex(AIMHeldNucleusError, 'atom 2 '):
+                AIM.from_file(path).integrate_basins(compute_bie=False)
+
+        # HF in 6-31G has both maxima: each row is the basin of the nucleus of its own index
+        for atom, order in (('H 0 0 1.7328; F 0 0 0', (0, 1)), ('F 0 0 0; H 0 0 1.7328', (1, 0))):
+            with self.subTest(atom=atom):
+                res = AIM(rhf(atom, '6-31g')).integrate_basins(compute_bie=False)
+                self.assertTrue(res['converged'])
+                for i, charge, n_el in zip(order, (1.0, 9.0), (0.363886, 9.636114)):
+                    self.assertEqual(res['atoms'][i]['Z'], charge)
+                    self.assertAlmostEqual(res['atoms'][i]['N'], n_el, delta=1e-4)
 
     @unittest.skipUnless(has_direct_libaim(), 'libaim C17 bridge is not built (ENABLE_AIM=OFF)')
     def test_crystal_cells_refused_or_unclassified_by_libaim(self):

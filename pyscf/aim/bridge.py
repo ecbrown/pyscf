@@ -130,6 +130,34 @@ class AIMCellClosureError(RuntimeError):
         self.n_cell = n_cell
 
 
+class AIMHeldNucleusError(RuntimeError):
+    '''A nucleus has no density maximum of its own within 0.3 bohr (AIM CONVENTIONS.md, K3):
+    it lies in the basin of another maximum, so no atomic table and no basin interaction
+    energies are given.  ``atoms`` lists ``(index, name, position, nearest maximum, distance)``
+    for each such nucleus, the last two None when no maximum is listed.
+    '''
+
+    def __init__(self, atoms, radius):
+        lines = []
+        for _, name, xyz, peak, distance in atoms:
+            line = (f'atom {name} at ({xyz[0]:.6f}, {xyz[1]:.6f}, {xyz[2]:.6f}) bohr has no density '
+                    'maximum of its own')
+            if peak is None:
+                line += ' (no maximum is listed)'
+            else:
+                line += (f'; the nearest maximum is at ({peak[0]:.6f}, {peak[1]:.6f}, {peak[2]:.6f}) bohr, '
+                         f'{distance:.6f} bohr away')
+            lines.append(line)
+        super().__init__(
+            'AIM: no atomic basins for this wavefunction: ' + '; '.join(lines) +
+            f'. Each nucleus needs a maximum of its own within {radius:g} bohr. No atomic table and no '
+            'basin interaction energies are given; `aim run` on an exported file (export_wfx or '
+            'export_h5) reports the multinuclear basin.')
+        self.atoms = atoms
+
+
+AIM_HOST_REFUSED = -101  # lib/aim/aim_host_basins.c
+
 AIM_CP_DEGENERATE = 0
 AIM_CP_ATTRACTOR = 1
 AIM_CP_BOND = 2
@@ -218,6 +246,16 @@ def _check_libaim_layout(dll):
             raise RuntimeError(
                 f'{struct.__name__} does not mirror the structure of {dll._name} (size and offsets '
                 f'{mirror} here, {list(built[:n])} in the library); rebuild pyscf/lib')
+
+
+def _check_libaim_adapter(dll):
+    '''Refuse a ``libaim`` built before the host adapter checked that every nucleus has a
+    density maximum: it would ignore the new arguments and give an atomic table where none
+    exists.'''
+    if not hasattr(dll, 'aim_host_nucleus_radius'):
+        raise RuntimeError(
+            f'{dll._name} was built before the nucleus check of the host adapter; rebuild '
+            'pyscf/lib with -DENABLE_AIM=ON')
 
 
 def _bind_libaim(dll):
@@ -368,15 +406,19 @@ def _bind_libaim(dll):
     dll.aim_wfn_set_xc_metadata.restype = c_int32
 
     # host adapter (lib/aim/aim_host_basins.c): every atom integrated by itself
-    # with tol_E = 3e-4, keeping each basin's convergence report.  Arguments:
+    # with tol_E = 3e-4, keeping each basin's convergence report, after every
+    # nucleus has been matched to a maximum of the critical-point list.  Arguments:
     # ctx, wfn, Z[natom], xyz[3*natom], compute_bie, sym_mode, unfold_full_orbit,
     # atoms_out, n_unique_out, delta_pair_out, summary_out4, report_out9[9*natom],
-    # n_unconverged_out.
+    # n_unconverged_out, atomic_number[natom], n_cps, cps, nucleus_gap_out[4*natom].
     dll.aim_host_integrate_basins.argtypes = [
         c_void_p, c_void_p, _p_f64, _p_f64, c_int32, c_int32, c_int32,
         POINTER(AIMAtomResult), _p_i32, _p_f64, _p_f64, _p_f64, _p_i32,
+        _p_i32, c_int32, POINTER(AIMCP), _p_f64,
     ]
     dll.aim_host_integrate_basins.restype = c_int32
+    dll.aim_host_nucleus_radius.argtypes = []
+    dll.aim_host_nucleus_radius.restype = c_double
     dll.aim_host_struct_layout.argtypes = [c_int32, POINTER(c_int64), c_int32]
     dll.aim_host_struct_layout.restype = c_int32
 
@@ -430,6 +472,7 @@ def _ensure_libaim():
         except OSError:
             return None
         _check_libaim_version(dll)
+        _check_libaim_adapter(dll)
         _bind_libaim(dll)
         _check_libaim_layout(dll)
         _libaim = dll
@@ -1973,9 +2016,9 @@ class AIM:
             raise RuntimeError(f'aim_refine_and_certify_cp failed, {_status_text(rc)}')
         return _cp_struct_to_dict(cp)
 
-    def find_critical_points(self, max_cps=128):
+    def _search_critical_points(self, max_cps):
+        '''``(n_found, cps, counts_nbrc, euler)`` of libaim's critical-point search.'''
         dll = _require_libaim()
-        max_cps = int(max_cps)
         cp_buf = (AIMCP * max_cps)()
         nbrc = np.zeros(4, dtype=np.int32)
         euler = c_int32(0)
@@ -1992,7 +2035,11 @@ class AIM:
         if int(euler.value) != 1:
             warnings.warn(
                 f'AIM critical-point search: Poincare-Hopf sum is {int(euler.value)}, not 1; '
-                'critical points are missing', RuntimeWarning, stacklevel=2)
+                'critical points are missing', RuntimeWarning, stacklevel=3)
+        return n_found, cp_buf, nbrc, int(euler.value)
+
+    def find_critical_points(self, max_cps=128, _search=None):
+        n_found, cp_buf, nbrc, euler = _search or self._search_critical_points(int(max_cps))
         cps = [_cp_struct_to_dict(cp_buf[i]) for i in range(n_found)]
         return {
             'cps': cps,
@@ -2001,7 +2048,7 @@ class AIM:
             'b': int(nbrc[1]),
             'r': int(nbrc[2]),
             'c': int(nbrc[3]),
-            'euler': int(euler.value),
+            'euler': euler,
         }
 
     def trace_bond_path(self, bcp_xyz_bohr, direction_sign=1, step_bohr=0.05, max_steps=400,
@@ -2054,6 +2101,16 @@ class AIM:
             )
         return self._nuclei
 
+    def _nuclear_identities(self, z_arr):
+        '''For the nucleus check: a number per centre, 0 for one without a positive charge
+        (a ghost) and so no nucleus, and a name.'''
+        numbers = np.where(z_arr > 0.0, np.maximum(np.rint(z_arr), 1.0), 0.0).astype(np.int32)
+        if self.mol is not None and self.mol.natm == len(z_arr):
+            names = [f'{self.mol.atom_pure_symbol(i)}{i + 1}' for i in range(self.mol.natm)]
+        else:
+            names = [str(i + 1) for i in range(len(z_arr))]
+        return numbers, names
+
     def integrate_basins(
         self,
         n_theta=None,
@@ -2063,6 +2120,7 @@ class AIM:
         sym_mode=AIM_SYM_MAXIMAL,
         unfold_full_orbit=True,
         compute_iqa=None,
+        _search=None,
     ):
         '''Integrate zero-flux atomic basins and local 3D punctured-Maxwell basin
         interaction energies (BIE) atom by atom via ``aim_host_integrate_basins``.
@@ -2074,11 +2132,13 @@ class AIM:
         still run).  ``sym_mode`` and ``unfold_full_orbit`` are ignored as well.
         ``compute_iqa`` is the deprecated name of ``compute_bie``.
 
-        Every entry of ``atoms`` is the basin of its own nucleus.  A nucleus that has
-        no density maximum of its own lies, by AIM's rule, inside another basin;
-        this call assigns no such host (``host_basin`` is 0 in every entry and is not
-        an assignment) and returns ``converged`` False for such a state.  ``aim run``
-        on the exported file gives the basin table with the host.
+        Every entry of ``atoms`` is the basin of its own nucleus, so every nucleus
+        needs a density maximum of its own within 0.3 bohr (ghost and point-charge
+        centres are none).  Where one has none, the call raises
+        :class:`AIMHeldNucleusError` before any integration; ``aim run`` on the
+        exported file gives the basin table with the multinuclear basin.  The
+        maxima come from the critical-point search, which this call therefore runs
+        (``host_basin`` is 0 in every entry and is not an assignment).
 
         The result holds ``E_BIE``/``V_BIE`` per atom, ``sum_E_BIE`` and
         ``bie_available`` (False, with NaN energies, when the data do not determine
@@ -2099,6 +2159,10 @@ class AIM:
         z_arr, xyz_arr = self._nuclear_framework()
         z_arr, z_p = _as_f64_ptr(z_arr)
         xyz_arr, xyz_p = _as_f64_ptr(xyz_arr)
+        numbers, names = self._nuclear_identities(z_arr)
+        numbers, numbers_p = _as_i32_ptr(numbers)
+        gap = np.zeros((nat, 4), dtype=np.float64)
+        n_cps, cps = (_search or self._search_critical_points(max(128, 16 * nat)))[:2]
 
         rc = int(dll.aim_host_integrate_basins(
             self._ctx.ptr,
@@ -2114,8 +2178,19 @@ class AIM:
             summary.ctypes.data_as(_p_f64),
             report.ctypes.data_as(_p_f64),
             ctypes.byref(n_unconv),
+            numbers_p,
+            n_cps,
+            cps,
+            gap.ctypes.data_as(_p_f64),
         ))
-        _ = (z_arr, xyz_arr)
+        _ = (z_arr, xyz_arr, numbers)
+        if rc == AIM_HOST_REFUSED:
+            raise AIMHeldNucleusError(
+                [(i, names[i], xyz_arr.reshape(-1, 3)[i].copy(),
+                  gap[i, 1:].copy() if gap[i, 0] >= 0.0 else None,
+                  float(gap[i, 0]) if gap[i, 0] >= 0.0 else None)
+                 for i in range(nat) if gap[i, 0] != -1.0],
+                float(dll.aim_host_nucleus_radius()))
         if rc not in (AIM_OK, AIM_ERR_UNSUPPORTED):
             raise RuntimeError(f'aim_host_integrate_basins failed, {_status_text(rc)}')
         if rc == AIM_ERR_UNSUPPORTED:
@@ -2141,8 +2216,7 @@ class AIM:
             bad = [i for i, a in enumerate(atoms) if a.get('converged') is False]
             warnings.warn(
                 f'AIM basin integration did NOT converge for atoms {bad} (0-based); their values and the '
-                'sums are not certified (a nucleus without its own density maximum also gives this; '
-                '`aim run` on an exported file reports it)', RuntimeWarning, stacklevel=2)
+                'sums are not certified', RuntimeWarning, stacklevel=2)
         return {
             'converged': n_unconv.value == 0,
             'n_unconverged_atoms': int(n_unconv.value),
@@ -2167,8 +2241,10 @@ class AIM:
         compute_iqa=None,
     ):
         '''Run full critical-point topology + zero-flux basin / 3D BIE integration.
-        ``n_theta``, ``n_phi`` and ``n_rad`` are ignored, see :meth:`integrate_basins`.'''
-        topo = self.find_critical_points()
+        ``n_theta``, ``n_phi`` and ``n_rad`` are ignored, see :meth:`integrate_basins`.
+        Raises :class:`AIMHeldNucleusError` as that method does.'''
+        search = self._search_critical_points(max(128, 16 * self.natoms))
+        topo = self.find_critical_points(_search=search)
         basins = self.integrate_basins(
             n_theta=n_theta,
             n_phi=n_phi,
@@ -2176,6 +2252,7 @@ class AIM:
             compute_bie=compute_bie,
             sym_mode=sym_mode,
             compute_iqa=compute_iqa,
+            _search=search,
         )
         return {'topology': topo, 'basins': basins}
 

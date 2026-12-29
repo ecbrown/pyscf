@@ -14,11 +14,17 @@
  * compatibility and ignored: every atom is integrated independently without
  * assuming symmetry.
  *
- * Every row is the basin of its own nucleus. The rule of CONVENTIONS.md K3 for
- * a nucleus without a density maximum of its own, which `aim run` applies, is
- * not applied here: no host is assigned (host_basin is 0 in every row), and the
- * capture ball of such a nucleus fails its check, so the basins are reported as
- * not converged.
+ * Every row is the basin of its own nucleus, and every nucleus needs a density
+ * maximum of its own within 0.3 bohr (CONVENTIONS.md, K3). A nucleus is a
+ * centre with atomic_number > 0 and a positive charge; ghost and point-charge
+ * centres are none. The maxima are the (3,-3) points of the caller's
+ * critical-point search, and nuclei and maxima are matched one to one, nearest
+ * pair first. A nucleus left without one would get an empty basin of charge +Z,
+ * and the basin that holds it would lack that charge, so the call returns
+ * AIM_HOST_REFUSED before any integration. nucleus_gap_out then holds, for each
+ * such nucleus, the distance to the nearest listed maximum (-2 when none is
+ * listed) and that maximum's position; it holds -1 for every other centre. A
+ * failed search (n_cps < 0) is returned as it is.
  *
  * Returns AIM_OK with every output written, also when basins are not converged
  * (*n_unconverged_atoms_out counts them). When compute_bie is asked of a
@@ -33,6 +39,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <aim.h>
@@ -40,6 +47,9 @@
 #if !AIM_VERSION_AT_LEAST(1, 2, 0)
 #  error "the PySCF AIM bridge needs libaim 1.2.0 or later (aim_atom_result.host_basin)"
 #endif
+
+#define HOST_NUCLEUS_RADIUS 0.3   /* bohr */
+#define AIM_HOST_REFUSED (-101)   /* outside the library's status codes */
 
 /* The constants that pyscf/aim/bridge.py repeats. */
 #define SAME(name, value) _Static_assert((name) == (value), #name " differs from pyscf/aim/bridge.py")
@@ -80,11 +90,75 @@ SAME(AIM_CP_CAGE, 4);
 #define HOST_TOL_E    3e-4 /* hartree per atom */
 #define HOST_MAX_RAYS 400000
 
+/* The radius within which a nucleus needs a density maximum of its own.
+ * pyscf/aim/bridge.py loads only a library that has this function: one built
+ * before the check would ignore the new arguments and give the old table. */
+AIM_API double aim_host_nucleus_radius(void);
+
+double aim_host_nucleus_radius(void)
+{
+    return HOST_NUCLEUS_RADIUS;
+}
+
+static double host_distance(const double *a, const double *b)
+{
+    return sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+}
+
+/* The number of nuclei without a maximum of their own, or AIM_ERR_NOMEM. */
+static int32_t host_nuclei_without_maximum(
+    int32_t nat, const int32_t *atomic_number, const double *atomic_Z, const double *atom_xyz,
+    int32_t n_cps, const aim_cp *cps, double *gap_out)
+{
+    int32_t *owns = (int32_t *)calloc((size_t)nat, sizeof(*owns));
+    int32_t *taken = (int32_t *)calloc((size_t)n_cps + 1u, sizeof(*taken));
+    if (!owns || !taken) {
+        free(owns);
+        free(taken);
+        return AIM_ERR_NOMEM;
+    }
+    for (;;) {
+        double best = HOST_NUCLEUS_RADIUS;
+        int32_t best_a = -1, best_i = -1;
+        for (int32_t a = 0; a < nat; ++a) {
+            if (owns[a] || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0)) continue;
+            for (int32_t i = 0; i < n_cps; ++i) {
+                if (taken[i] || cps[i].type != AIM_CP_ATTRACTOR) continue;
+                double d = host_distance(cps[i].xyz, &atom_xyz[3 * a]);
+                if (d <= best) { best = d; best_a = a; best_i = i; }
+            }
+        }
+        if (best_a < 0) break;
+        owns[best_a] = 1;
+        taken[best_i] = 1;
+    }
+    int32_t missing = 0;
+    for (int32_t a = 0; a < nat; ++a) {
+        double *gap = &gap_out[4 * a];
+        gap[0] = -1.0;
+        gap[1] = gap[2] = gap[3] = 0.0;
+        if (owns[a] || atomic_number[a] <= 0 || !(atomic_Z[a] > 0.0)) continue;
+        ++missing;
+        gap[0] = -2.0;
+        for (int32_t i = 0; i < n_cps; ++i) {
+            if (cps[i].type != AIM_CP_ATTRACTOR) continue;
+            double d = host_distance(cps[i].xyz, &atom_xyz[3 * a]);
+            if (gap[0] < 0.0 || d < gap[0]) {
+                gap[0] = d;
+                memcpy(&gap[1], cps[i].xyz, 3u * sizeof(double));
+            }
+        }
+    }
+    free(owns);
+    free(taken);
+    return missing;
+}
+
 AIM_API int32_t aim_host_integrate_basins(
     aim_ctx *ctx,
     const aim_wfn *wfn,
-    const double *atomic_Z,         /* [natom], or NULL: nuclear_charge is N + q */
-    const double *atom_xyz,         /* [3 * natom], or NULL: center is left zero */
+    const double *atomic_Z,         /* [natom] */
+    const double *atom_xyz,         /* [3 * natom] */
     int32_t compute_bie,
     int32_t sym_mode,               /* ignored */
     int32_t unfold_full_orbit,      /* ignored: every atom is integrated */
@@ -93,7 +167,11 @@ AIM_API int32_t aim_host_integrate_basins(
     double *delta_pair_out,         /* may be NULL */
     double *summary_out4,           /* may be NULL */
     double *report_out9,            /* [9 * natom], rows as aim_integrate_atom_adaptive_flat */
-    int32_t *n_unconverged_atoms_out);
+    int32_t *n_unconverged_atoms_out,
+    const int32_t *atomic_number,   /* [natom], 0 for a ghost or point-charge centre */
+    int32_t n_cps,                  /* what aim_find_critical_points returned */
+    const aim_cp *cps,              /* [n_cps], its list */
+    double *nucleus_gap_out);       /* [4 * natom] */
 
 /* The size and then the offset of every field, in declaration order, of the
  * structures that pyscf/aim/bridge.py mirrors with ctypes: which = 0 is aim_cp,
@@ -141,14 +219,27 @@ int32_t aim_host_integrate_basins(
     double *delta_pair_out,
     double *summary_out4,
     double *report_out9,
-    int32_t *n_unconverged_atoms_out)
+    int32_t *n_unconverged_atoms_out,
+    const int32_t *atomic_number,
+    int32_t n_cps,
+    const aim_cp *cps,
+    double *nucleus_gap_out)
 {
     (void)sym_mode;
     (void)unfold_full_orbit;
-    if (!wfn || !atoms_out || !report_out9 || !n_unconverged_atoms_out) {
+    if (!wfn || !atoms_out || !report_out9 || !n_unconverged_atoms_out || !atomic_Z || !atom_xyz ||
+        !atomic_number || (n_cps > 0 && !cps) || !nucleus_gap_out) {
         return AIM_ERR_ARG;
     }
     *n_unconverged_atoms_out = 0;
+    if (n_unique_computed_out) *n_unique_computed_out = 0;
+    int32_t nat = aim_wfn_natoms(wfn);
+    if (nat <= 0) return AIM_ERR_ARG;
+    memset(atoms_out, 0, (size_t)nat * sizeof(aim_atom_result));
+    memset(report_out9, 0, 9u * (size_t)nat * sizeof(double));
+    if (n_cps < 0) return n_cps;
+    int32_t missing = host_nuclei_without_maximum(nat, atomic_number, atomic_Z, atom_xyz, n_cps, cps, nucleus_gap_out);
+    if (missing != 0) return missing < 0 ? missing : AIM_HOST_REFUSED;
     int32_t no_pair_density = 0;
     if (compute_bie) {
         int32_t tier = 0;
@@ -159,11 +250,6 @@ int32_t aim_host_integrate_basins(
             compute_bie = 0;
         }
     }
-    int32_t nat = aim_wfn_natoms(wfn);
-    if (nat <= 0) return AIM_ERR_ARG;
-    memset(atoms_out, 0, (size_t)nat * sizeof(aim_atom_result));
-    memset(report_out9, 0, 9u * (size_t)nat * sizeof(double));
-
     double sum_N = 0.0, sum_L = 0.0, sum_E = 0.0, max_L = 0.0;
     for (int32_t a = 0; a < nat; ++a) {
         double row[14];
@@ -177,8 +263,8 @@ int32_t aim_host_integrate_basins(
         r->volume = row[5]; r->G = row[6]; r->K = row[7]; r->L = row[8];
         r->V_BIE = row[10]; r->E_BIE = row[11];
         r->dV_surf = row[12]; r->lambda_loc = row[13];
-        r->nuclear_charge = atomic_Z ? atomic_Z[a] : row[0] + row[1];
-        if (atom_xyz) memcpy(r->center, &atom_xyz[3 * a], 3u * sizeof(double));
+        r->nuclear_charge = atomic_Z[a];
+        memcpy(r->center, &atom_xyz[3 * a], 3u * sizeof(double));
         if (no_pair_density) { /* not computed: never E_BIE = G */
             r->V_BIE = r->E_BIE = NAN;
             report_out9[9 * a + 2] = report_out9[9 * a + 4] = NAN;
